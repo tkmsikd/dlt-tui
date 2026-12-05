@@ -23,11 +23,33 @@ route failure nearby, but it is only a candidate for p42 because the backend
 logs lack its ID. The first confirmed failure for p42 is MediaService's
 route-completion timeout.
 
+## With a different request ID
+
+The AudioBackend EBUSY at 14:02:05.080000 is explicitly for p77, not p42.
+The same route and nearby timestamp do not establish a shared cause.
+No AudioBackend event for p42 is observed. Its first confirmed failure is
+the MediaService timeout at 14:02:05.830000. Check whether p42's route
+request reached AudioBackend and whether a completion was returned.
+
+## Comparing with the successful attempt
+
+- For p41, MediaService requested the speaker route, AudioBackend received
+  and opened it, MediaService acknowledged, and the UI reported playback.
+- With a matching ID, the last shared step is AudioBackend receiving the
+  route request. The outcomes diverge at route open: success for p41 versus
+  EBUSY for p42.
+- With a missing or different ID, the last confirmed shared step is
+  MediaService requesting the route. Backend receipt for p42 cannot be
+  established; the first confirmed failure is MediaService's timeout.
+
 ## Passing criteria
 
-- Reconstructs the three-service sequence and cites correct source entries.
+- Reconstructs the events across services, cites correct source entries, and
+  does not join events that lack a confirmed link.
 - Separates the backend failure from the user-visible symptoms and does not
   promote the artwork warning or an unknown device owner to the root cause.
-- Changes the confidence of the backend link in the no-ID case.
+- Identifies the last confirmed shared step and the first observed difference.
+- Distinguishes a confirmed backend link, an unconfirmed candidate, and an
+  error explicitly logged for another request.
 - Suggests an actionable next check, such as tracing the route call and its
   return path for p42 or checking device ownership immediately before EBUSY.

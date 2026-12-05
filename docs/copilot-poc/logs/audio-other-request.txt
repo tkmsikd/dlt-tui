@@ -1,0 +1,5 @@
+Timestamp, ECU, APP, CTX, Level, Payload
+14:01:56.950000 [IVI1] [AUD] [ROUT] [INF] Route open received req=p41 route=speaker
+14:01:57.000000 [IVI1] [AUD] [ROUT] [INF] Route opened req=p41 route=speaker
+14:02:05.050000 [IVI1] [AUD] [ROUT] [INF] Route open received req=p77 route=speaker
+14:02:05.080000 [IVI1] [AUD] [ROUT] [ERR] Route open failed while acquiring device req=p77 route=speaker result=EBUSY

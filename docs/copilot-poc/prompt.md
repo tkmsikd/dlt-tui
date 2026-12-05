@@ -12,8 +12,11 @@ Service map:
 Return:
 
 1. A short timeline across services for the affected playback attempt.
-2. The first observed relevant failure and its downstream symptoms.
-3. What is confirmed, what is only a hypothesis, and one next check that
+2. Compared with the earlier successful playback, the last step observed
+   in both attempts and the first point where the observed paths differ.
+   Separate an explicit failure from a step that simply was not logged.
+3. The first observed relevant failure and its downstream symptoms.
+4. What is confirmed, what is only a hypothesis, and one next check that
    would distinguish the leading explanations.
 
 For each important claim, cite the filename, timestamp, APP/CTX and a short
