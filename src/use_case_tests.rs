@@ -90,7 +90,7 @@ fn investigation_exports_unfiltered_context_from_binary_files() {
     enter_filter(&mut app, 'a', "HMI1");
     assert_eq!(app.filtered_log_indices.len(), 1);
 
-    app.export_investigation_to(temp.path());
+    app.export_investigation_to(temp.path(), Default::default());
     app.on_tick();
     assert_eq!(app.filtered_log_indices.len(), 1);
     let report_path = fs::read_dir(temp.path())
@@ -110,6 +110,10 @@ fn investigation_exports_unfiltered_context_from_binary_files() {
     assert!(report.contains("source=2 message=3"));
     assert!(report.contains("media.dlt"));
     assert!(report.contains("clock=StorageAbsolute timestamp_us=70000000"));
+    assert!(report.contains("time=1970-01-01T00:01:10.000000Z delta=-30.000000s"));
+    assert!(report.contains("time=1970-01-01T00:01:40.000000Z delta=+0.000000s"));
+    assert!(report.contains("time=1970-01-01T00:02:10.000000Z delta=+30.000000s"));
+    assert!(report.contains("Comparable entries outside window: 2"));
     assert!(report.find("route open").unwrap() < report.find("play timeout").unwrap());
     assert!(report.find("play timeout").unwrap() < report.find("route reset").unwrap());
     assert!(!report.contains("too early"));

@@ -463,6 +463,9 @@ pub fn draw(f: &mut Frame, app: &App) {
                 crate::app::FilterInputMode::AppId => "Filter APP ID",
                 crate::app::FilterInputMode::CtxId => "Filter CTX ID",
                 crate::app::FilterInputMode::MinLevel => "Filter Min Level (F/E/W/I/D/V)",
+                crate::app::FilterInputMode::InvestigationWindow => {
+                    "Investigation before,after (seconds; 0-86400 each)"
+                }
             };
             string = format!("{}: {}_", prefix, app.filter_input);
         }

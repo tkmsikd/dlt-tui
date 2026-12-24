@@ -1,4 +1,5 @@
 use crate::explorer::{self, FileEntry};
+use crate::exporter::InvestigationWindow;
 use crate::parser::DltMessage;
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -39,6 +40,7 @@ pub enum FilterInputMode {
     AppId,
     CtxId,
     MinLevel,
+    InvestigationWindow,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +66,7 @@ struct ExportJob {
     indices: Vec<usize>,
     cursor: usize,
     writer: Option<crate::exporter::TextWriter>,
-    investigation: bool,
+    investigation_anchor_us: Option<u64>,
     completed: bool,
 }
 
@@ -1120,6 +1122,17 @@ impl App {
                             }
                             self.filter.min_level = level;
                         }
+                        FilterInputMode::InvestigationWindow => {
+                            if let Some(window) =
+                                input.as_deref().and_then(InvestigationWindow::parse)
+                            {
+                                self.export_investigation_to(Path::new("."), window);
+                            } else {
+                                self.error_message =
+                                    Some("Use before,after seconds (0-86400 each)".into());
+                            }
+                            return;
+                        }
                     }
                     self.begin_filter();
                     if was_cleared {
@@ -1201,7 +1214,11 @@ impl App {
                 self.on_export();
             }
             KeyCode::Char('I') if self.screen == AppScreen::LogViewer => {
-                self.export_investigation_to(Path::new("."));
+                self.export_investigation_to(Path::new("."), InvestigationWindow::default());
+            }
+            KeyCode::Char('i') if self.screen == AppScreen::LogViewer => {
+                self.filter_input_mode = Some(FilterInputMode::InvestigationWindow);
+                self.filter_input.clear();
             }
             KeyCode::Char('S') if self.screen == AppScreen::LogViewer => {
                 self.save_filter_config();
@@ -1373,7 +1390,11 @@ impl App {
         self.start_export(Path::new(""), self.filtered_log_indices.clone(), None);
     }
 
-    pub(crate) fn export_investigation_to(&mut self, directory: &Path) {
+    pub(crate) fn export_investigation_to(
+        &mut self,
+        directory: &Path,
+        window: InvestigationWindow,
+    ) {
         use crate::exporter::Investigation;
 
         if self.export_job.is_some() {
@@ -1392,7 +1413,7 @@ impl App {
             self.error_message = Some("Select a log entry first".to_string());
             return;
         };
-        let Some(mut investigation) = Investigation::select(&self.logs, anchor) else {
+        let Some(mut investigation) = Investigation::select(&self.logs, anchor, window) else {
             self.error_message = Some("Select a file log with a known timestamp".to_string());
             return;
         };
@@ -1440,7 +1461,9 @@ impl App {
                         indices,
                         cursor: 0,
                         writer: Some(writer),
-                        investigation: investigation.is_some(),
+                        investigation_anchor_us: investigation
+                            .as_ref()
+                            .map(|report| self.logs[report.anchor].message.timestamp_us),
                         completed: false,
                     });
                     self.export_progress = Some((0, count));
@@ -1479,8 +1502,8 @@ impl App {
                 return;
             };
             let writer = job.writer.as_mut().expect("active export has a writer");
-            let result = if job.investigation {
-                writer.write_investigation_entry(entry)
+            let result = if let Some(anchor_us) = job.investigation_anchor_us {
+                writer.write_investigation_entry(entry, anchor_us)
             } else {
                 writer.write_message(&entry.message)
             };
@@ -2835,6 +2858,33 @@ mod tests {
     }
 
     #[test]
+    fn investigation_custom_window_input_does_not_change_filters() {
+        let mut app = App::new();
+        app.screen = AppScreen::LogViewer;
+        app.filter.text = Some("original".into());
+        let filter = app.filter.clone();
+        app.handle_key(make_key(KeyCode::Char('i')), 100);
+        assert_eq!(
+            app.filter_input_mode,
+            Some(FilterInputMode::InvestigationWindow)
+        );
+        app.handle_key(make_key(KeyCode::Char('9')), 100);
+        app.handle_key(make_key(KeyCode::Esc), 100);
+        assert_eq!(app.filter_input_mode, None);
+        app.handle_key(make_key(KeyCode::Char('i')), 100);
+        for c in "120,30".chars() {
+            app.handle_key(make_key(KeyCode::Char(c)), 100);
+        }
+        app.handle_key(make_key(KeyCode::Enter), 100);
+        assert_eq!(
+            app.error_message.as_deref(),
+            Some("Select a log entry first")
+        );
+        assert_eq!(app.filter, filter);
+        assert!(app.export_job.is_none());
+    }
+
+    #[test]
     fn test_export_writes_logs_incrementally_and_finishes() {
         let temp_dir = tempfile::tempdir().unwrap();
         let path = temp_dir.path().join("export.txt");
@@ -2849,7 +2899,7 @@ mod tests {
             indices,
             cursor: 0,
             writer: Some(writer),
-            investigation: false,
+            investigation_anchor_us: None,
             completed: false,
         });
         app.export_progress = Some((0, MAX_LOGS_PER_TICK + 1));

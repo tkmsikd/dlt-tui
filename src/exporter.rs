@@ -6,15 +6,48 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
-const WINDOW_US: u64 = 30_000_000;
 const MAX_ENTRIES: usize = 500;
 const MAX_PAYLOAD_BYTES: usize = 2048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InvestigationWindow {
+    before_us: u64,
+    after_us: u64,
+}
+
+impl Default for InvestigationWindow {
+    fn default() -> Self {
+        Self {
+            before_us: 30_000_000,
+            after_us: 30_000_000,
+        }
+    }
+}
+
+impl InvestigationWindow {
+    pub fn parse(input: &str) -> Option<Self> {
+        let (before, after) = input.split_once(',')?;
+        let before = before.trim().parse::<u64>().ok()?;
+        let after = after.trim().parse::<u64>().ok()?;
+        if before > 86_400 || after > 86_400 {
+            return None;
+        }
+        Some(Self {
+            before_us: before * 1_000_000,
+            after_us: after * 1_000_000,
+        })
+    }
+}
 
 pub(crate) struct Investigation {
     pub anchor: usize,
     pub indices: Vec<usize>,
     in_window: usize,
     incomparable: usize,
+    outside_window: usize,
+    window: InvestigationWindow,
+    start_us: u64,
+    end_us: u64,
 }
 
 fn comparable_time(anchor: &LogEntry, entry: &LogEntry) -> Option<u64> {
@@ -39,26 +72,31 @@ fn comparable_time(anchor: &LogEntry, entry: &LogEntry) -> Option<u64> {
 }
 
 impl Investigation {
-    pub fn select(logs: &[LogEntry], anchor: usize) -> Option<Self> {
+    pub fn select(logs: &[LogEntry], anchor: usize, window: InvestigationWindow) -> Option<Self> {
         let selected = logs.get(anchor)?;
         selected.source_file.as_ref()?;
         let center = comparable_time(selected, selected)?;
+        let start_us = center.saturating_sub(window.before_us);
+        let end_us = center.saturating_add(window.after_us);
         let mut nearest = BinaryHeap::new();
         let mut in_window = 0;
         let mut incomparable = 0;
+        let mut outside_window = 0;
         for (index, entry) in logs.iter().enumerate() {
             let Some(time) = comparable_time(selected, entry) else {
                 incomparable += 1;
                 continue;
             };
             let distance = time.abs_diff(center);
-            if distance <= WINDOW_US {
+            if (start_us..=end_us).contains(&time) {
                 in_window += 1;
                 // Keep the anchor even when many entries share its timestamp.
                 nearest.push((distance, index != anchor, index));
                 if nearest.len() > MAX_ENTRIES {
                     nearest.pop();
                 }
+            } else {
+                outside_window += 1;
             }
         }
         let mut indices: Vec<_> = nearest.into_iter().map(|(_, _, index)| index).collect();
@@ -68,8 +106,29 @@ impl Investigation {
             indices,
             in_window,
             incomparable,
+            outside_window,
+            window,
+            start_us,
+            end_us,
         })
     }
+}
+
+fn readable_time(domain: TimestampDomain, us: u64) -> String {
+    match domain {
+        TimestampDomain::StorageAbsolute => i64::try_from(us)
+            .ok()
+            .and_then(|us| jiff::Timestamp::from_microsecond(us).ok())
+            .map_or_else(|| "N/A".into(), |timestamp| format!("{timestamp:.6}")),
+        TimestampDomain::DaemonRelative => format!("T+{}.{:06}s", us / 1_000_000, us % 1_000_000),
+        _ => "N/A".into(),
+    }
+}
+
+fn anchor_delta(timestamp_us: u64, anchor_us: u64) -> String {
+    let sign = if timestamp_us < anchor_us { '-' } else { '+' };
+    let delta = timestamp_us.abs_diff(anchor_us);
+    format!("{sign}{}.{:06}s", delta / 1_000_000, delta % 1_000_000)
 }
 
 pub struct TextWriter {
@@ -114,7 +173,26 @@ impl TextWriter {
                 anchor.source_index + 1,
                 anchor.source_message_number
             )?;
-            writeln!(file, "Window: +/-{} us; view filters ignored", WINDOW_US)?;
+            let domain = anchor.message.timestamp_domain;
+            writeln!(
+                file,
+                "Anchor time: clock={domain:?} timestamp_us={} time={}",
+                anchor.message.timestamp_us,
+                readable_time(domain, anchor.message.timestamp_us)
+            )?;
+            writeln!(
+                file,
+                "Window: before={} us; after={} us; view filters ignored",
+                report.window.before_us, report.window.after_us
+            )?;
+            writeln!(
+                file,
+                "Range: start_us={} end_us={} start={} end={}",
+                report.start_us,
+                report.end_us,
+                readable_time(domain, report.start_us),
+                readable_time(domain, report.end_us)
+            )?;
             writeln!(
                 file,
                 "Matches: {}; omitted by {}-entry limit: {}; incomparable timestamps omitted (whole capture): {}",
@@ -122,6 +200,11 @@ impl TextWriter {
                 MAX_ENTRIES,
                 report.in_window.saturating_sub(MAX_ENTRIES),
                 report.incomparable
+            )?;
+            writeln!(
+                file,
+                "Comparable entries outside window: {}",
+                report.outside_window
             )?;
             writeln!(
                 file,
@@ -151,7 +234,11 @@ impl TextWriter {
         })
     }
 
-    pub(crate) fn write_investigation_entry(&mut self, entry: &LogEntry) -> io::Result<()> {
+    pub(crate) fn write_investigation_entry(
+        &mut self,
+        entry: &LogEntry,
+        anchor_us: u64,
+    ) -> io::Result<()> {
         let log = &entry.message;
         let payload = log.payload_text();
         let mut end = payload.len().min(MAX_PAYLOAD_BYTES);
@@ -160,7 +247,7 @@ impl TextWriter {
         }
         write!(
             self.file,
-            "source={} message={} file={:?} clock={:?} timestamp_us={}",
+            "source={} message={} file={:?} clock={:?} timestamp_us={} time={} delta={}",
             entry.source_index + 1,
             entry.source_message_number,
             entry
@@ -168,7 +255,9 @@ impl TextWriter {
                 .as_deref()
                 .map_or_else(|| Path::new("-"), |path| path.as_path()),
             log.timestamp_domain,
-            log.timestamp_us
+            log.timestamp_us,
+            readable_time(log.timestamp_domain, log.timestamp_us),
+            anchor_delta(log.timestamp_us, anchor_us)
         )?;
         if log.timestamp_domain == TimestampDomain::DaemonRelative {
             write!(
@@ -257,10 +346,10 @@ mod tests {
         ];
         logs[2].daemon_epoch = 1;
         logs[3].message.ecu_id = "ECU2".into();
-        let report = Investigation::select(&logs, 1).unwrap();
+        let report = Investigation::select(&logs, 1, Default::default()).unwrap();
         assert_eq!(report.indices, [0, 1]);
         assert_eq!(report.incomparable, 5);
-        assert!(Investigation::select(&logs, 6).is_none());
+        assert!(Investigation::select(&logs, 6, Default::default()).is_none());
     }
 
     #[test]
@@ -277,7 +366,7 @@ mod tests {
             entry.daemon_wrap_offset = WRAP;
         }
         for (anchor, expected) in [(1, [0, 1]), (2, [2, 3])] {
-            let report = Investigation::select(&logs, anchor).unwrap();
+            let report = Investigation::select(&logs, anchor, Default::default()).unwrap();
             assert_eq!(report.indices, expected);
             assert_eq!(report.incomparable, 2);
         }
@@ -290,11 +379,76 @@ mod tests {
             .collect();
         logs[0].message.timestamp_us = 101;
         let anchor = logs.len() - 1;
-        let report = Investigation::select(&logs, anchor).unwrap();
+        let report = Investigation::select(&logs, anchor, Default::default()).unwrap();
         assert_eq!(report.in_window, MAX_ENTRIES + 2);
         assert_eq!(report.indices.len(), MAX_ENTRIES);
         assert_eq!(report.indices.last(), Some(&anchor));
         assert!(!report.indices.contains(&0));
+    }
+
+    #[test]
+    fn investigation_window_accepts_asymmetric_inclusive_bounds() {
+        let logs: Vec<_> = [
+            79_999_999,
+            80_000_000,
+            200_000_000,
+            230_000_000,
+            230_000_001,
+        ]
+        .into_iter()
+        .map(|ts| entry(0, ts, TimestampDomain::StorageAbsolute))
+        .collect();
+        let window = InvestigationWindow::parse("120,30").unwrap();
+        let report = Investigation::select(&logs, 2, window).unwrap();
+        assert_eq!(report.indices, [1, 2, 3]);
+        assert_eq!(
+            (report.start_us, report.end_us, report.outside_window),
+            (80_000_000, 230_000_000, 2)
+        );
+        let tiny =
+            Investigation::select(&logs, 2, InvestigationWindow::parse("0,0").unwrap()).unwrap();
+        assert_eq!(tiny.indices, [2]);
+        let early = Investigation::select(&logs, 0, window).unwrap();
+        assert_eq!(early.start_us, 0);
+    }
+
+    #[test]
+    fn investigation_window_rejects_invalid_or_oversized_input() {
+        for input in [
+            "",
+            "30",
+            "30,30,30",
+            "-1,30",
+            "30,86401",
+            "18446744073709551615,0",
+            "1.5,2",
+        ] {
+            assert!(InvestigationWindow::parse(input).is_none(), "{input}");
+        }
+        assert!(InvestigationWindow::parse("86400, 0").is_some());
+    }
+
+    #[test]
+    fn investigation_timestamps_keep_precision_and_direction() {
+        assert_eq!(
+            readable_time(TimestampDomain::StorageAbsolute, 50_525_830_000),
+            "1970-01-01T14:02:05.830000Z"
+        );
+        assert_eq!(
+            readable_time(TimestampDomain::StorageAbsolute, 86_400_000_001),
+            "1970-01-02T00:00:00.000001Z"
+        );
+        assert_eq!(
+            readable_time(TimestampDomain::DaemonRelative, 1_234_500),
+            "T+1.234500s"
+        );
+        assert_eq!(
+            readable_time(TimestampDomain::StorageAbsolute, u64::MAX),
+            "N/A"
+        );
+        assert_eq!(anchor_delta(50_525_830_000, 50_526_010_000), "-0.180000s");
+        assert_eq!(anchor_delta(50_526_011_000, 50_526_010_000), "+0.001000s");
+        assert_eq!(anchor_delta(1, 1), "+0.000000s");
     }
 
     #[test]

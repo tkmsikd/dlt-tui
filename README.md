@@ -107,6 +107,7 @@ A typical triage session: press `l` `W` `Enter` to hide everything below warning
 | `t`                    | Toggle delta time between messages     |
 | `E`                    | Export filtered logs to file           |
 | `I`                    | Export investigation around selection |
+| `i`                    | Export with custom investigation window |
 | `q` / `Esc`            | Back to File Explorer                  |
 
 When Sources or Contexts has focus, `j`/`k` navigates the complete ranked list, including entries outside the visible pane. Source entries use their paths so files with the same basename remain distinct.
@@ -129,6 +130,8 @@ In the detail view, `j`/`k` changes logs and PageUp/PageDown scrolls the detail 
 - `.zip` archives: only the first file entry is read; directory entries are skipped. Zip one `.dlt` per archive, or use `.gz`.
 - `E` exports the filtered view to `dlt_export_<timestamp>.txt` in the current working directory.
 - `I` exports the 30 seconds before and after the selected event to `dlt_investigation_<timestamp>.txt` in the current working directory. It searches all loaded file logs, ignoring the active view filters. It retains up to 500 nearest entries in time order and caps each decoded payload at 2 KiB before escaping. The report includes input errors, omissions, source paths, and one-based parsed message numbers.
+- `i` prompts for `before,after` in seconds (each 0-86400); for example, `120,30` includes two minutes before and 30 seconds after the selected event. Enter exports once with that window; Esc cancels without changing filters or the default `I` behavior.
+- Investigation reports include full UTC storage timestamps or raw daemon-relative time, the original microsecond value, signed seconds relative to the selected event, range bounds, and the count of comparable entries outside the window.
 - Investigation exports require completed file loading and a known timestamp on the selected event. Absolute timestamps use recorded storage time; clock synchronization across files is not verified. Relative timestamps are compared only for the same source, ECU, and detected daemon epoch, and never across an inferred counter wrap because it could be a restart. Review the local paths and payloads before sharing an export.
 - Payload text is sanitized before rendering, so logs containing escape sequences can't mess with your terminal.
 
