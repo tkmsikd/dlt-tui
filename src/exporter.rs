@@ -28,12 +28,11 @@ fn comparable_time(anchor: &LogEntry, entry: &LogEntry) -> Option<u64> {
         (TimestampDomain::DaemonRelative, TimestampDomain::DaemonRelative)
             if anchor.source_index == entry.source_index
                 && anchor.message.ecu_id == entry.message.ecu_id
-                && anchor.daemon_epoch == entry.daemon_epoch =>
+                && anchor.daemon_epoch == entry.daemon_epoch
+                && anchor.daemon_wrap_offset == entry.daemon_wrap_offset =>
         {
-            entry
-                .message
-                .timestamp_us
-                .checked_add(entry.daemon_wrap_offset)
+            // A backward jump classified as a wrap could also be a restart.
+            Some(entry.message.timestamp_us)
         }
         _ => None,
     }
@@ -142,6 +141,10 @@ impl TextWriter {
             )?;
             writeln!(
                 file,
+                "Entries across inferred wraps are counted as incomparable: a wrap cannot be distinguished from a restart."
+            )?;
+            writeln!(
+                file,
                 "Absence from this excerpt does not prove an event did not occur."
             )?;
             writeln!(file)
@@ -241,11 +244,10 @@ mod tests {
     }
 
     #[test]
-    fn investigation_relative_window_rejects_incompatible_clocks_and_uses_wrap_offset() {
+    fn investigation_relative_window_rejects_incompatible_clocks() {
         use TimestampDomain::{DaemonRelative, Missing, StorageAbsolute};
-        const WRAP: u64 = (u32::MAX as u64 + 1) * 100;
         let mut logs = [
-            entry(0, WRAP - 100, DaemonRelative),
+            entry(0, 0, DaemonRelative),
             entry(0, 100, DaemonRelative),
             entry(0, 200, DaemonRelative),
             entry(0, 200, DaemonRelative),
@@ -253,13 +255,32 @@ mod tests {
             entry(0, 100, StorageAbsolute),
             entry(0, 0, Missing),
         ];
-        logs[1].daemon_wrap_offset = WRAP;
         logs[2].daemon_epoch = 1;
         logs[3].message.ecu_id = "ECU2".into();
         let report = Investigation::select(&logs, 1).unwrap();
         assert_eq!(report.indices, [0, 1]);
         assert_eq!(report.incomparable, 5);
         assert!(Investigation::select(&logs, 6).is_none());
+    }
+
+    #[test]
+    fn investigation_does_not_cross_an_inferred_wrap_in_either_direction() {
+        use TimestampDomain::DaemonRelative;
+        const WRAP: u64 = (u32::MAX as u64 + 1) * 100;
+        let mut logs = [
+            entry(0, WRAP - 200, DaemonRelative),
+            entry(0, WRAP - 100, DaemonRelative),
+            entry(0, 100, DaemonRelative),
+            entry(0, 200, DaemonRelative),
+        ];
+        for entry in &mut logs[2..] {
+            entry.daemon_wrap_offset = WRAP;
+        }
+        for (anchor, expected) in [(1, [0, 1]), (2, [2, 3])] {
+            let report = Investigation::select(&logs, anchor).unwrap();
+            assert_eq!(report.indices, expected);
+            assert_eq!(report.incomparable, 2);
+        }
     }
 
     #[test]

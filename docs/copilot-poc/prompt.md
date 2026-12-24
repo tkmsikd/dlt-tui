@@ -2,6 +2,7 @@
 
 At about 14:02:06, the user reported that tapping Play left the playback UI
 unresponsive. Analyze only the three attached log files.
+The timestamps in these synthetic logs all use the same clock.
 
 Service map:
 
