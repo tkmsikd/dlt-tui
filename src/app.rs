@@ -54,6 +54,7 @@ pub struct LogEntry {
     pub message: DltMessage,
     pub source_file: Option<Arc<PathBuf>>,
     pub source_index: usize,
+    pub source_message_number: usize,
     pub daemon_epoch: u64,
     pub daemon_wrap_offset: u64,
 }
@@ -63,6 +64,7 @@ struct ExportJob {
     indices: Vec<usize>,
     cursor: usize,
     writer: Option<crate::exporter::TextWriter>,
+    investigation: bool,
     completed: bool,
 }
 
@@ -81,6 +83,7 @@ impl LogEntry {
             message,
             source_file: source_file.map(Arc::new),
             source_index,
+            source_message_number: 0,
             daemon_epoch: 0,
             daemon_wrap_offset: 0,
         }
@@ -90,11 +93,13 @@ impl LogEntry {
         message: DltMessage,
         source_file: Option<Arc<PathBuf>>,
         source_index: usize,
+        source_message_number: usize,
     ) -> Self {
         Self {
             message,
             source_file,
             source_index,
+            source_message_number,
             daemon_epoch: 0,
             daemon_wrap_offset: 0,
         }
@@ -149,14 +154,17 @@ pub struct App {
     skipped_bytes_shared: Option<Arc<AtomicUsize>>,
     tcp_error: Option<Arc<Mutex<Option<String>>>>,
     file_errors: Option<Arc<Mutex<Vec<String>>>>,
+    file_error_count: usize,
     /// BUG-1: Generation counter incremented on every apply_filter() call.
     /// on_tick() only appends new indices if filter_generation hasn't changed.
     filter_generation: u64,
     text_regex_cache: Option<(Option<String>, Option<regex::Regex>)>,
     filter_scan_cursor: Option<usize>,
     export_job: Option<ExportJob>,
-    daemon_clock_state: BTreeMap<usize, (u64, u64, u64)>,
+    daemon_clock_state: DaemonClockState,
 }
+
+type DaemonClockState = BTreeMap<usize, BTreeMap<String, (u64, u64, u64)>>;
 
 impl Default for App {
     fn default() -> Self {
@@ -199,6 +207,7 @@ impl App {
             skipped_bytes_shared: None,
             tcp_error: None,
             file_errors: None,
+            file_error_count: 0,
             filter_generation: 0,
             text_regex_cache: None,
             filter_scan_cursor: None,
@@ -311,6 +320,7 @@ impl App {
         self.horizontal_scroll = 0;
         self.show_time_delta = false;
         self.skipped_bytes = 0;
+        self.file_error_count = 0;
 
         let (tx, rx) = std::sync::mpsc::sync_channel(LOG_CHANNEL_CAPACITY);
         self.log_receiver = Some(rx);
@@ -335,15 +345,18 @@ impl App {
 
                 let source_file = Arc::new(path.clone());
                 let mut receiver_open = true;
+                let mut source_message_number = 0;
                 let stream_result = crate::tcp_client::stream_from_reader_with_handler(
                     stream,
                     Arc::clone(&skipped_shared),
                     |message| {
+                        source_message_number += 1;
                         let sent = tx
                             .send(LogEntry::new_with_shared_source(
                                 message,
                                 Some(Arc::clone(&source_file)),
                                 source_index,
+                                source_message_number,
                             ))
                             .is_ok();
                         receiver_open = sent;
@@ -510,18 +523,19 @@ impl App {
         }
     }
 
-    fn record_daemon_epoch(
-        state_by_source: &mut BTreeMap<usize, (u64, u64, u64)>,
-        entry: &mut LogEntry,
-    ) {
+    fn record_daemon_epoch(state_by_source: &mut DaemonClockState, entry: &mut LogEntry) {
         if entry.message.timestamp_domain != crate::parser::TimestampDomain::DaemonRelative {
             return;
         }
         const WRAP_PERIOD_US: u64 = (u32::MAX as u64 + 1) * 100;
-        let state =
-            state_by_source
-                .entry(entry.source_index)
-                .or_insert((entry.message.timestamp_us, 0, 0));
+        let clocks = state_by_source.entry(entry.source_index).or_default();
+        let ecu = &entry.message.ecu_id;
+        let state = match clocks.get_mut(ecu) {
+            Some(state) => state,
+            None => clocks
+                .entry(ecu.clone())
+                .or_insert((entry.message.timestamp_us, 0, 0)),
+        };
         let previous = state.0;
         if entry.message.timestamp_us < previous
             && previous - entry.message.timestamp_us <= WRAP_PERIOD_US / 2
@@ -789,6 +803,7 @@ impl App {
                             && let Ok(errors) = file_errors.lock()
                             && let Some(first) = errors.first()
                         {
+                            self.file_error_count = errors.len();
                             self.error_message = Some(if errors.len() == 1 {
                                 format!("Failed to load {}", first)
                             } else {
@@ -1185,6 +1200,9 @@ impl App {
             KeyCode::Char('E') if self.screen == AppScreen::LogViewer => {
                 self.on_export();
             }
+            KeyCode::Char('I') if self.screen == AppScreen::LogViewer => {
+                self.export_investigation_to(Path::new("."));
+            }
             KeyCode::Char('S') if self.screen == AppScreen::LogViewer => {
                 self.save_filter_config();
             }
@@ -1303,6 +1321,7 @@ impl App {
         self.error_message = None;
         self.info_message = None;
         self.file_errors = None;
+        self.file_error_count = 0;
         self.load_filter_config();
         self.begin_filter();
         self.is_loading = true;
@@ -1351,8 +1370,49 @@ impl App {
             return;
         }
 
+        self.start_export(Path::new(""), self.filtered_log_indices.clone(), None);
+    }
+
+    pub(crate) fn export_investigation_to(&mut self, directory: &Path) {
+        use crate::exporter::Investigation;
+
+        if self.export_job.is_some() {
+            self.info_message = Some("An export is already in progress".to_string());
+            return;
+        }
+        if self.connection_info.is_some() {
+            self.error_message = Some("Investigation export requires a file capture".to_string());
+            return;
+        }
+        if self.is_loading || self.filter_scan_cursor.is_some() {
+            self.error_message = Some("Wait for loading and filtering to finish".to_string());
+            return;
+        }
+        let Some(&anchor) = self.filtered_log_indices.get(self.logs_selected_index) else {
+            self.error_message = Some("Select a log entry first".to_string());
+            return;
+        };
+        let Some(mut investigation) = Investigation::select(&self.logs, anchor) else {
+            self.error_message = Some("Select a file log with a known timestamp".to_string());
+            return;
+        };
+        let indices = std::mem::take(&mut investigation.indices);
+        self.start_export(directory, indices, Some(investigation));
+    }
+
+    fn start_export(
+        &mut self,
+        directory: &Path,
+        indices: Vec<usize>,
+        investigation: Option<crate::exporter::Investigation>,
+    ) {
         let now = jiff::Zoned::now();
-        let base = format!("dlt_export_{}", now.strftime("%Y%m%d_%H%M%S"));
+        let prefix = if investigation.is_some() {
+            "dlt_investigation"
+        } else {
+            "dlt_export"
+        };
+        let base = format!("{prefix}_{}", now.strftime("%Y%m%d_%H%M%S"));
 
         for suffix in 0..=999 {
             let filename = if suffix == 0 {
@@ -1360,15 +1420,27 @@ impl App {
             } else {
                 format!("{base}_{suffix}.txt")
             };
-            let path = PathBuf::from(&filename);
-            match crate::exporter::TextWriter::create_new(&path) {
+            let path = directory.join(filename);
+            let writer = if let Some(report) = &investigation {
+                crate::exporter::TextWriter::create_investigation(
+                    &path,
+                    report,
+                    &self.logs[report.anchor],
+                    self.file_error_count,
+                    self.skipped_bytes,
+                )
+            } else {
+                crate::exporter::TextWriter::create_new(&path)
+            };
+            match writer {
                 Ok(writer) => {
-                    let count = self.filtered_log_indices.len();
+                    let count = indices.len();
                     self.export_job = Some(ExportJob {
                         path,
-                        indices: self.filtered_log_indices.clone(),
+                        indices,
                         cursor: 0,
                         writer: Some(writer),
+                        investigation: investigation.is_some(),
                         completed: false,
                     });
                     self.export_progress = Some((0, count));
@@ -1406,12 +1478,13 @@ impl App {
                 self.error_message = Some("Export cancelled: log data changed".to_string());
                 return;
             };
-            if let Err(error) = job
-                .writer
-                .as_mut()
-                .expect("active export has a writer")
-                .write_message(&entry.message)
-            {
+            let writer = job.writer.as_mut().expect("active export has a writer");
+            let result = if job.investigation {
+                writer.write_investigation_entry(entry)
+            } else {
+                writer.write_message(&entry.message)
+            };
+            if let Err(error) = result {
                 self.export_progress = None;
                 self.error_message = Some(format!("Export failed: {error}"));
                 return;
@@ -1746,11 +1819,13 @@ mod tests {
             mock_entry(1_000, "first", None, 0).message,
             Some(Arc::clone(&source)),
             0,
+            1,
         );
         let second = LogEntry::new_with_shared_source(
             mock_entry(2_000, "second", None, 0).message,
             Some(Arc::clone(&source)),
             0,
+            2,
         );
 
         assert!(Arc::ptr_eq(
@@ -2731,6 +2806,35 @@ mod tests {
     }
 
     #[test]
+    fn relative_clock_tracking_keeps_ecus_independent_within_one_file() {
+        use crate::parser::TimestampDomain::DaemonRelative;
+        let mut clocks = DaemonClockState::new();
+        let mut first = mock_entry(1000, "", Some("a.dlt"), 0);
+        first.message.timestamp_domain = DaemonRelative;
+        let mut other = first.clone();
+        other.message.ecu_id = "ECU2".into();
+        other.message.timestamp_us = 100;
+        let mut next = first.clone();
+        next.message.timestamp_us = 1100;
+        for entry in [&mut first, &mut other, &mut next] {
+            App::record_daemon_epoch(&mut clocks, entry);
+            assert_eq!((entry.daemon_epoch, entry.daemon_wrap_offset), (0, 0));
+        }
+    }
+
+    #[test]
+    fn investigation_shortcut_requires_a_selection() {
+        let mut app = App::new();
+        app.screen = AppScreen::LogViewer;
+        app.handle_key(make_key(KeyCode::Char('I')), 100);
+        assert_eq!(
+            app.error_message.as_deref(),
+            Some("Select a log entry first")
+        );
+        assert!(app.export_job.is_none());
+    }
+
+    #[test]
     fn test_export_writes_logs_incrementally_and_finishes() {
         let temp_dir = tempfile::tempdir().unwrap();
         let path = temp_dir.path().join("export.txt");
@@ -2745,6 +2849,7 @@ mod tests {
             indices,
             cursor: 0,
             writer: Some(writer),
+            investigation: false,
             completed: false,
         });
         app.export_progress = Some((0, MAX_LOGS_PER_TICK + 1));

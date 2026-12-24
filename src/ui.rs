@@ -219,7 +219,8 @@ pub fn draw(f: &mut Frame, app: &App) {
                         let previous_entry = &app.logs[previous_idx];
                         (
                             &previous_entry.message,
-                            previous_entry.source_index == entry.source_index,
+                            previous_entry.source_index == entry.source_index
+                                && previous_entry.message.ecu_id == log.ecu_id,
                             previous_entry.daemon_epoch == entry.daemon_epoch,
                         )
                     });
