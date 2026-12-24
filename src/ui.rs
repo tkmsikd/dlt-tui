@@ -307,7 +307,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                     .split(chunks[0]);
 
                 let meta_text = format!(
-                    "Timestamp: {} ({} μs, {:?})\nECU ID: {}\nAPP ID: {}\nCTX ID: {}\nSource: {}\nLevel: {:?}\n\nPayload Default Text: \n{}",
+                    "Timestamp: {} ({} μs, {:?})\nECU ID: {}\nAPP ID: {}\nCTX ID: {}\nSource: {}\nLevel: {:?}\nMessage ID: {}\n\nPayload Default Text: \n{}",
                     format_message_timestamp(log),
                     log.timestamp_us,
                     log.timestamp_domain,
@@ -316,6 +316,8 @@ pub fn draw(f: &mut Frame, app: &App) {
                     log.ctid.as_deref().unwrap_or("-"),
                     entry.source_identity(),
                     log.log_level,
+                    log.message_id
+                        .map_or_else(|| "-".to_string(), |id| format!("0x{id:08X}")),
                     log.payload_text()
                 );
 

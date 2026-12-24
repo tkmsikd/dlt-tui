@@ -1,5 +1,15 @@
 # DLT-TUI 品質レビュー・修正計画（2026-09-09）
 
+## 2026-12-24 追補
+
+- `serde`/`serde_core`/`serde_derive` を 1.0.230、`serde_json` を 1.0.157 へ更新し、`cargo audit --deny warnings` の警告を解消した。
+- RustSec workflowのPR/master push path filterを削除し、すべてのPRで監査を実行するようにした。required checkへの追加はGitHub設定側で未実施。
+- 空ファイル・全破損ファイルのロード完了時に、0件になった理由をUIへ表示する回帰処理とテストを追加した。
+- 非VerboseのLog/TraceメッセージだけMessage IDをLE/BEで分離し、Control payloadは保持するparserと詳細画面表示を追加した。
+- 設定ファイル置換をWindowsで既存ファイルを退避・復元できる方式にし、ファイル/TCPロードの再開始時に旧ワーカーをキャンセルする処理を追加した。
+- 調査exportのtimestamp上限、inclusive window、UTF-8 payload上限の境界回帰テストを追加した。
+- README/CONTRIBUTINGのテスト手順をCIと同じlocked all-targets実行へ統一した。
+
 ## 目標と完了条件
 
 現行のbinary-only構成とRust 1.88対応を維持し、確認できた不具合・監査失敗・資料の不一致を修正する。
@@ -45,5 +55,5 @@ package一覧にprogress.mdとレビュー資料が入らないことを確認�
 
 ## 公開状態
 
-修正はローカルのみ。既存GitHub Actionsの失敗履歴・通知は、この差分をmasterへ反映するまで解消しない。
-crates.io / Homebrewの公開版も未変更。次リリースで本修正を配布する。
+今回の修正は作業ブランチへ反映する。required checkやブランチ保護設定の変更、masterへのマージは別途行う。
+crates.io / Homebrewの公開版は未変更。次リリースで本修正を配布する。

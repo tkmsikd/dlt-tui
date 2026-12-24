@@ -316,7 +316,7 @@ mod tests {
         // Standard Header
         msg.push(0x21); // HTYP: UEH=1, VERS=1
         msg.push(0x00); // MCNT
-        let total_len: u16 = 4 + 10 + payload.len() as u16;
+        let total_len: u16 = 4 + 10 + 4 + payload.len() as u16;
         msg.extend_from_slice(&total_len.to_be_bytes()); // BIG ENDIAN per spec
         // Extended Header (10 bytes)
         // MSIN: verbose=0, MSTP=0(Log), MTIN=4(Info) => (4 << 4) = 0x40
@@ -324,7 +324,8 @@ mod tests {
         msg.push(1); // NOAR
         msg.extend_from_slice(b"APP1");
         msg.extend_from_slice(b"CTX1");
-        // Payload
+        // Message ID and payload
+        msg.extend_from_slice(&0x0102_0304u32.to_le_bytes());
         msg.extend_from_slice(payload);
         msg
     }
@@ -333,12 +334,13 @@ mod tests {
         let mut msg = Vec::new();
         msg.push(0x21); // HTYP: UEH=1, VERS=1
         msg.push(0x00); // MCNT
-        let total_len: u16 = 4 + 10 + payload.len() as u16;
+        let total_len: u16 = 4 + 10 + 4 + payload.len() as u16;
         msg.extend_from_slice(&total_len.to_be_bytes());
         msg.push(0x40); // MSIN: non-verbose Info log
         msg.push(1); // NOAR
         msg.extend_from_slice(b"APP1");
         msg.extend_from_slice(b"CTX1");
+        msg.extend_from_slice(&0x0102_0304u32.to_le_bytes());
         msg.extend_from_slice(payload);
         msg
     }
@@ -361,12 +363,13 @@ mod tests {
         let mut data = Vec::new();
         data.push(0x31); // HTYP: UEH=1, WTMS=1, VERS=1
         data.push(0x00);
-        data.extend_from_slice(&23u16.to_be_bytes());
+        data.extend_from_slice(&27u16.to_be_bytes());
         data.extend_from_slice(&42_000u32.to_be_bytes());
         data.push(0x40);
         data.push(1);
         data.extend_from_slice(b"APP1");
         data.extend_from_slice(b"CTX1");
+        data.extend_from_slice(&0x0102_0304u32.to_le_bytes());
         data.extend_from_slice(b"Hello");
         let (tx, rx) = mpsc::channel();
 
@@ -514,7 +517,7 @@ mod tests {
         outer_payload.extend_from_slice(&embedded);
         outer_payload.extend_from_slice(b"After");
         let outer = build_dlt_message_without_storage_header(&outer_payload);
-        let split = 14 + b"Before".len() + embedded.len();
+        let split = 18 + b"Before".len() + embedded.len();
         let reader = ScriptedReader {
             steps: VecDeque::from([
                 Ok(outer[..split].to_vec()),
@@ -541,7 +544,7 @@ mod tests {
         outer_payload.extend_from_slice(&embedded);
         outer_payload.extend_from_slice(b"After");
         let outer = build_dlt_message_without_storage_header(&outer_payload);
-        let split = 14 + b"Before".len() + embedded.len();
+        let split = 18 + b"Before".len() + embedded.len();
         let reader = ScriptedReader {
             steps: VecDeque::from([
                 Ok(outer[..split].to_vec()),
@@ -568,7 +571,7 @@ mod tests {
         full_payload.extend_from_slice(&embedded);
         full_payload.extend_from_slice(b"Missing tail");
         let mut truncated_outer = build_dlt_message_without_storage_header(&full_payload);
-        truncated_outer.truncate(14 + b"Before".len() + embedded.len());
+        truncated_outer.truncate(18 + b"Before".len() + embedded.len());
         let (tx, rx) = mpsc::channel();
         let skipped_bytes = Arc::new(AtomicUsize::new(0));
 
@@ -580,7 +583,7 @@ mod tests {
         .unwrap();
 
         let messages: Vec<_> = rx.try_iter().collect();
-        assert_eq!(skipped_bytes.load(Ordering::Relaxed), 20);
+        assert_eq!(skipped_bytes.load(Ordering::Relaxed), 24);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].payload_text(), "Embedded");
     }

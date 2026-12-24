@@ -6,13 +6,45 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 const LOG_CHANNEL_CAPACITY: usize = 256;
 const MAX_LOGS_PER_TICK: usize = 1024;
 const MAX_FILTER_CONFIG_BYTES: u64 = 1_048_576;
 static CONFIG_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
+
+fn replace_config_file(temp_path: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(temp_path, destination)
+    }
+
+    #[cfg(windows)]
+    {
+        // Windows does not replace an existing file with rename(). Move the
+        // old file aside first and restore it if installing the new file fails.
+        let backup_path = temp_path.with_extension("bak");
+        let had_destination = destination.exists();
+        if had_destination {
+            std::fs::rename(destination, &backup_path)?;
+        }
+        match std::fs::rename(temp_path, destination) {
+            Ok(()) => {
+                if had_destination {
+                    let _ = std::fs::remove_file(backup_path);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if had_destination {
+                    let _ = std::fs::rename(&backup_path, destination);
+                }
+                Err(error)
+            }
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Clone)]
 pub enum AppScreen {
@@ -156,6 +188,7 @@ pub struct App {
     skipped_bytes_shared: Option<Arc<AtomicUsize>>,
     tcp_error: Option<Arc<Mutex<Option<String>>>>,
     file_errors: Option<Arc<Mutex<Vec<String>>>>,
+    load_cancel: Option<Arc<AtomicBool>>,
     file_error_count: usize,
     /// BUG-1: Generation counter incremented on every apply_filter() call.
     /// on_tick() only appends new indices if filter_generation hasn't changed.
@@ -209,6 +242,7 @@ impl App {
             skipped_bytes_shared: None,
             tcp_error: None,
             file_errors: None,
+            load_cancel: None,
             file_error_count: 0,
             filter_generation: 0,
             text_regex_cache: None,
@@ -267,7 +301,7 @@ impl App {
                 std::io::Write::write_all(&mut temp, content.as_bytes())?;
                 temp.sync_all()?;
                 drop(temp);
-                std::fs::rename(&temp_path, destination)
+                replace_config_file(&temp_path, destination)
             })();
             match save_result {
                 Ok(()) => {
@@ -307,6 +341,7 @@ impl App {
     }
 
     pub fn load_files(&mut self, paths: Vec<PathBuf>) -> std::io::Result<()> {
+        self.cancel_loading();
         self.cancel_export();
         self.logs.clear();
         self.daemon_clock_state.clear();
@@ -332,9 +367,14 @@ impl App {
 
         let file_errors = Arc::new(Mutex::new(Vec::new()));
         self.file_errors = Some(Arc::clone(&file_errors));
+        let load_cancel = Arc::new(AtomicBool::new(false));
+        self.load_cancel = Some(Arc::clone(&load_cancel));
 
         std::thread::spawn(move || {
             for (source_index, path) in paths.into_iter().enumerate() {
+                if load_cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 let stream = match crate::fs_reader::open_dlt_stream(&path) {
                     Ok(s) => s,
                     Err(e) => {
@@ -352,6 +392,10 @@ impl App {
                     stream,
                     Arc::clone(&skipped_shared),
                     |message| {
+                        if load_cancel.load(Ordering::Relaxed) {
+                            receiver_open = false;
+                            return false;
+                        }
                         source_message_number += 1;
                         let sent = tx
                             .send(LogEntry::new_with_shared_source(
@@ -824,8 +868,22 @@ impl App {
                         if let Some(ref shared) = self.skipped_bytes_shared {
                             self.skipped_bytes = shared.load(Ordering::Relaxed);
                         }
+                        if self.error_message.is_none()
+                            && self.connection_info.is_none()
+                            && self.logs.is_empty()
+                        {
+                            self.error_message = if self.skipped_bytes > 0 {
+                                Some(format!(
+                                    "No DLT messages found (skipped {} bytes)",
+                                    self.skipped_bytes
+                                ))
+                            } else {
+                                Some("No DLT messages found in selected files".to_string())
+                            };
+                        }
                         self.skipped_bytes_shared = None;
                         self.log_receiver = None;
+                        self.load_cancel = None;
                         break;
                     }
                 }
@@ -1328,6 +1386,7 @@ impl App {
     }
 
     pub fn connect_tcp(&mut self, addr: &str) {
+        self.cancel_loading();
         self.cancel_export();
         self.logs.clear();
         self.daemon_clock_state.clear();
@@ -1357,13 +1416,20 @@ impl App {
         // BUG-5: shared error state so background thread can report connection failures
         let tcp_error = Arc::new(Mutex::new(None));
         self.tcp_error = Some(Arc::clone(&tcp_error));
+        let load_cancel = Arc::new(AtomicBool::new(false));
+        self.load_cancel = Some(Arc::clone(&load_cancel));
 
         let addr_owned = addr.to_string();
         std::thread::spawn(move || {
             if let Err(e) = crate::tcp_client::stream_from_tcp_with_handler(
                 &addr_owned,
                 skipped_shared,
-                |message| tx.send(LogEntry::new(message, None, 0)).is_ok(),
+                |message| {
+                    if load_cancel.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    tx.send(LogEntry::new(message, None, 0)).is_ok()
+                },
             ) && let Ok(mut guard) = tcp_error.lock()
             {
                 *guard = Some(e.to_string());
@@ -1484,6 +1550,12 @@ impl App {
         if self.export_job.take().is_some() {
             self.export_progress = None;
             self.info_message = Some("Export cancelled because the log set changed".to_string());
+        }
+    }
+
+    fn cancel_loading(&mut self) {
+        if let Some(cancel) = self.load_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
         }
     }
 
@@ -2981,6 +3053,78 @@ mod tests {
         let error = app.error_message.as_deref().unwrap_or_default();
         assert!(error.starts_with("Failed to load "));
         assert!(error.contains("missing.dlt"));
+    }
+
+    #[test]
+    fn test_empty_file_reports_no_dlt_messages() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("empty.dlt");
+        std::fs::write(&path, []).unwrap();
+        let mut app = App::new();
+
+        app.load_files(vec![path]).unwrap();
+        for _ in 0..100 {
+            app.on_tick();
+            if !app.is_loading {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        assert_eq!(
+            app.error_message.as_deref(),
+            Some("No DLT messages found in selected files")
+        );
+    }
+
+    #[test]
+    fn test_corrupt_file_reports_skipped_bytes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("corrupt.dlt");
+        std::fs::write(&path, b"not a DLT file").unwrap();
+        let mut app = App::new();
+
+        app.load_files(vec![path]).unwrap();
+        for _ in 0..100 {
+            app.on_tick();
+            if !app.is_loading {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let error = app.error_message.as_deref().unwrap_or_default();
+        assert!(error.starts_with("No DLT messages found (skipped "));
+        assert!(error.ends_with(" bytes)"));
+    }
+
+    #[test]
+    fn test_config_replacement_preserves_new_content_when_destination_exists() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let destination = temp_dir.path().join(".dlt-tui.toml");
+        let temporary = temp_dir.path().join(".dlt-tui.toml.1.tmp");
+        std::fs::write(&destination, b"old = true\n").unwrap();
+        std::fs::write(&temporary, b"new = true\n").unwrap();
+
+        replace_config_file(&temporary, &destination).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(destination).unwrap(),
+            "new = true\n"
+        );
+        assert!(!temporary.exists());
+    }
+
+    #[test]
+    fn test_replacing_a_load_cancels_the_previous_worker() {
+        let mut app = App::new();
+        let previous = Arc::new(AtomicBool::new(false));
+        app.load_cancel = Some(Arc::clone(&previous));
+
+        app.cancel_loading();
+
+        assert!(previous.load(Ordering::Relaxed));
+        assert!(app.load_cancel.is_none());
     }
 
     #[test]

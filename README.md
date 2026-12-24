@@ -141,7 +141,7 @@ Tracked as [issues](https://github.com/tkmsikd/dlt-tui/issues): bookmarking and 
 
 ## Contributing
 
-Issues and PRs welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). `cargo test` runs the whole suite; you can generate `sample.dlt` for manual testing with `cargo test --test generate_sample_dlt -- --ignored --nocapture`.
+Issues and PRs welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). `cargo test --all-targets --locked` runs the whole suite; you can generate `sample.dlt` for manual testing with `cargo test --test generate_sample_dlt -- --ignored --nocapture`.
 
 ## License
 

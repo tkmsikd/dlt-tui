@@ -21,10 +21,11 @@ fn storage_message(timestamp_sec: u32, level: u8, apid: &[u8; 4], payload: &[u8]
     bytes.extend_from_slice(&0_u32.to_le_bytes());
     bytes.extend_from_slice(b"ECU1");
     bytes.extend_from_slice(&[0x21, 0]);
-    bytes.extend_from_slice(&(14_u16 + payload.len() as u16).to_be_bytes());
+    bytes.extend_from_slice(&(18_u16 + payload.len() as u16).to_be_bytes());
     bytes.extend_from_slice(&[level << 4, 0]);
     bytes.extend_from_slice(apid);
     bytes.extend_from_slice(b"CTX1");
+    bytes.extend_from_slice(&0x0102_0304u32.to_le_bytes());
     bytes.extend_from_slice(payload);
     bytes
 }
@@ -32,11 +33,12 @@ fn storage_message(timestamp_sec: u32, level: u8, apid: &[u8; 4], payload: &[u8]
 fn raw_message(timestamp_ticks: u32, counter: u8, payload: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&[0x31, counter]);
-    bytes.extend_from_slice(&(18_u16 + payload.len() as u16).to_be_bytes());
+    bytes.extend_from_slice(&(22_u16 + payload.len() as u16).to_be_bytes());
     bytes.extend_from_slice(&timestamp_ticks.to_be_bytes());
     bytes.extend_from_slice(&[3 << 4, 0]);
     bytes.extend_from_slice(b"LIVE");
     bytes.extend_from_slice(b"TCP1");
+    bytes.extend_from_slice(&0x0102_0304u32.to_be_bytes());
     bytes.extend_from_slice(payload);
     bytes
 }

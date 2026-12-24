@@ -1,5 +1,17 @@
 # 品質改善作業の状態
 
+2026-12-24。品質計画の第1段階（依存関係・RustSec監査）を実装・ローカル検証。
+
+- 非Verbose DLTのLog/Trace Message IDをLE/BEで分離し、Control payloadは保持するparser処理と詳細画面表示を追加。
+- 設定ファイルの既存置換をWindows対応の退避・復元方式にし、ロード開始時に旧ワーカーをキャンセルする処理を追加。
+- 調査exportのu64 timestamp上限、inclusive window、UTF-8 payload上限の境界回帰テストを追加。
+- README/CONTRIBUTINGのテスト手順をCIと同じ `cargo test --all-targets --locked` に統一。
+- `serde`/`serde_core`/`serde_derive` を 1.0.230、`serde_json` を 1.0.157 へ更新。
+- `.github/workflows/audit.yml` のPR/ master push path filterを削除し、全PRでRustSecを実行する構成へ変更。
+- 空ファイル・全破損ファイルのロード完了時に理由を表示する回帰処理とテストを追加。
+- `cargo audit --deny warnings`、`cargo test --all-targets --locked`（192 passed / 2 ignored）、Clippy、format、MSRV、package検証が成功。
+- required checkへのRustSec追加、ブランチ保護設定の変更は未実施。
+
 2026-09-09。全体レビューと第一段階のローカル修正・検証が完了。
 
 - 詳細計画: docs/QUALITY_REVIEW_2026-09-09.md

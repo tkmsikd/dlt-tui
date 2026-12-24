@@ -413,6 +413,20 @@ mod tests {
     }
 
     #[test]
+    fn investigation_window_saturates_at_u64_timestamp_limit() {
+        let logs = vec![
+            entry(0, u64::MAX - 1, TimestampDomain::StorageAbsolute),
+            entry(0, u64::MAX, TimestampDomain::StorageAbsolute),
+        ];
+        let report =
+            Investigation::select(&logs, 0, InvestigationWindow::parse("0,1").unwrap()).unwrap();
+
+        assert_eq!(report.start_us, u64::MAX - 1);
+        assert_eq!(report.end_us, u64::MAX);
+        assert_eq!(report.indices, [0, 1]);
+    }
+
+    #[test]
     fn investigation_window_rejects_invalid_or_oversized_input() {
         for input in [
             "",
@@ -490,5 +504,35 @@ mod tests {
 
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read_to_string(export_path).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn investigation_export_truncates_utf8_payload_on_character_boundary() {
+        let payload = "界".repeat(1024);
+        let mut message = DltMessage::new(
+            1_000_000,
+            "ECU1".to_string(),
+            Some("APP1".to_string()),
+            Some("CTX1".to_string()),
+            Some(crate::parser::LogLevel::Info),
+            payload.into_bytes(),
+        );
+        message.timestamp_domain = TimestampDomain::StorageAbsolute;
+        let entry = LogEntry::new(message, Some("capture.dlt".into()), 0);
+        let logs = [entry];
+        let report = Investigation::select(&logs, 0, Default::default()).unwrap();
+        let temp_dir = tempdir().unwrap();
+        let export_path = temp_dir.path().join("investigation.txt");
+        let mut writer =
+            TextWriter::create_investigation(&export_path, &report, &logs[0], 0, 0).unwrap();
+
+        writer
+            .write_investigation_entry(&logs[0], 1_000_000)
+            .unwrap();
+        writer.finish().unwrap();
+
+        let content = fs::read_to_string(export_path).unwrap();
+        assert!(content.contains("[payload truncated]"));
+        assert!(content.is_char_boundary(content.len()));
     }
 }
