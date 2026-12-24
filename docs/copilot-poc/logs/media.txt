@@ -1,0 +1,7 @@
+Timestamp, ECU, APP, CTX, Level, Payload
+14:01:56.930000 [IVI1] [MED] [CTRL] [INF] Opening audio route req=p41 route=speaker
+14:01:57.020000 [IVI1] [MED] [CTRL] [INF] Audio route ready; acknowledging UI req=p41
+14:02:04.970000 [IVI1] [MED] [CTRL] [WRN] Artwork cache miss req=art99; using placeholder
+14:02:05.030000 [IVI1] [MED] [CTRL] [INF] Opening audio route req=p42 route=speaker
+14:02:05.830000 [IVI1] [MED] [CTRL] [ERR] No audio route completion before deadline req=p42
+14:02:05.831000 [IVI1] [MED] [CTRL] [WRN] Will not send playback-started acknowledgement req=p42

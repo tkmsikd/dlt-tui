@@ -1,0 +1,7 @@
+Timestamp, ECU, APP, CTX, Level, Payload
+14:01:56.900000 [IVI1] [HMI] [PLAY] [INF] Play pressed req=p41
+14:01:57.040000 [IVI1] [HMI] [PLAY] [INF] Playback started req=p41
+14:02:05.000000 [IVI1] [HMI] [PLAY] [INF] Play pressed req=p42
+14:02:05.010000 [IVI1] [HMI] [PLAY] [DBG] State changed to waiting_for_playback req=p42
+14:02:06.010000 [IVI1] [HMI] [PLAY] [ERR] Playback acknowledgement timed out req=p42
+14:02:06.011000 [IVI1] [HMI] [PLAY] [WRN] Playback controls remain disabled req=p42

@@ -70,6 +70,53 @@ fn enter_filter(app: &mut App, opener: char, value: &str) {
 }
 
 #[test]
+fn investigation_exports_unfiltered_context_from_binary_files() {
+    let temp = tempdir().unwrap();
+    let ui = temp.path().join("ui.dlt");
+    let media = temp.path().join("media.dlt");
+    fs::write(&ui, storage_message(100, 2, b"HMI1", b"play timeout")).unwrap();
+    let messages = [
+        storage_message(69, 4, b"MED1", b"too early"),
+        storage_message(70, 4, b"MED1", b"route open"),
+        storage_message(130, 4, b"MED1", b"route reset"),
+        storage_message(131, 4, b"MED1", b"too late"),
+    ];
+    fs::write(&media, messages.concat()).unwrap();
+    let mut app = App::new();
+    app.load_files(vec![ui, media, temp.path().join("missing.dlt")])
+        .unwrap();
+    wait_for_load(&mut app);
+    reset_external_config(&mut app);
+    enter_filter(&mut app, 'a', "HMI1");
+    assert_eq!(app.filtered_log_indices.len(), 1);
+
+    app.export_investigation_to(temp.path());
+    app.on_tick();
+    assert_eq!(app.filtered_log_indices.len(), 1);
+    let report_path = fs::read_dir(temp.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("dlt_investigation_")
+        })
+        .expect("investigation export");
+    let report = fs::read_to_string(report_path).unwrap();
+    assert!(report.contains("Anchor: source=1 message=1"));
+    assert!(report.contains("Input files with errors: 1"));
+    assert!(report.contains("source=2 message=2"));
+    assert!(report.contains("source=2 message=3"));
+    assert!(report.contains("media.dlt"));
+    assert!(report.contains("clock=StorageAbsolute timestamp_us=70000000"));
+    assert!(report.find("route open").unwrap() < report.find("play timeout").unwrap());
+    assert!(report.find("play timeout").unwrap() < report.find("route reset").unwrap());
+    assert!(!report.contains("too early"));
+    assert!(!report.contains("too late"));
+}
+
+#[test]
 fn offline_triage_loads_filters_and_exports_mixed_captures() {
     let temp = tempdir().unwrap();
     let raw_path = temp.path().join("triage.dlt");
