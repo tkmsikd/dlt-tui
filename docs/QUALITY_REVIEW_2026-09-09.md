@@ -6,7 +6,7 @@
 - RustSec workflowのPR/master push path filterを削除し、master向けのすべてのPRで監査を実行するようにした。required checkへの追加はGitHub設定側で未実施。
 - 空ファイル・全破損ファイルのロード完了時に、0件になった理由をUIへ表示する回帰処理とテストを追加した。
 - 非VerboseのLog/TraceメッセージだけMessage IDをLE/BEで分離し、Control payloadは保持するparserと詳細画面表示を追加した。
-- 設定ファイル置換をWindowsで既存ファイルを退避・復元できる方式にし、ファイル/TCPロードの再開始時に旧ワーカーをキャンセルする処理を追加した。
+- 設定ファイルは既存ファイルを先に移動せず単一のrenameで置換し、ファイル/TCPロードの再開始時に旧ワーカーをキャンセルする処理を追加した。
 - 調査exportのtimestamp上限、inclusive window、UTF-8 payload上限の境界回帰テストを追加した。
 - README/CONTRIBUTINGのテスト手順をCIと同じlocked all-targets実行へ統一した。
 

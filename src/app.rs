@@ -15,35 +15,7 @@ const MAX_FILTER_CONFIG_BYTES: u64 = 1_048_576;
 static CONFIG_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
 
 fn replace_config_file(temp_path: &Path, destination: &Path) -> std::io::Result<()> {
-    #[cfg(not(windows))]
-    {
-        std::fs::rename(temp_path, destination)
-    }
-
-    #[cfg(windows)]
-    {
-        // Windows does not replace an existing file with rename(). Move the
-        // old file aside first and restore it if installing the new file fails.
-        let backup_path = temp_path.with_extension("bak");
-        let had_destination = destination.exists();
-        if had_destination {
-            std::fs::rename(destination, &backup_path)?;
-        }
-        match std::fs::rename(temp_path, destination) {
-            Ok(()) => {
-                if had_destination {
-                    let _ = std::fs::remove_file(backup_path);
-                }
-                Ok(())
-            }
-            Err(error) => {
-                if had_destination {
-                    let _ = std::fs::rename(&backup_path, destination);
-                }
-                Err(error)
-            }
-        }
-    }
+    std::fs::rename(temp_path, destination)
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -3113,6 +3085,17 @@ mod tests {
             "new = true\n"
         );
         assert!(!temporary.exists());
+    }
+
+    #[test]
+    fn test_config_replacement_failure_keeps_existing_destination() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let destination = temp_dir.path().join(".dlt-tui.toml");
+        let missing = temp_dir.path().join("missing.tmp");
+        std::fs::write(&destination, b"old = true\n").unwrap();
+
+        assert!(replace_config_file(&missing, &destination).is_err());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"old = true\n");
     }
 
     #[test]

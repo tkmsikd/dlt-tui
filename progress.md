@@ -3,7 +3,7 @@
 2026-12-24。品質計画の第1段階（依存関係・RustSec監査）を実装・ローカル検証。
 
 - 非Verbose DLTのLog/Trace Message IDをLE/BEで分離し、Control payloadは保持するparser処理と詳細画面表示を追加。
-- 設定ファイルの既存置換をWindows対応の退避・復元方式にし、ロード開始時に旧ワーカーをキャンセルする処理を追加。
+- 設定ファイルは既存ファイルを先に移動せず単一のrenameで置換し、ロード開始時に旧ワーカーをキャンセルする処理を追加。
 - 調査exportのu64 timestamp上限、inclusive window、UTF-8 payload上限の境界回帰テストを追加。
 - README/CONTRIBUTINGのテスト手順をCIと同じ `cargo test --all-targets --locked` に統一。
 - `serde`/`serde_core`/`serde_derive` を 1.0.230、`serde_json` を 1.0.157 へ更新。
