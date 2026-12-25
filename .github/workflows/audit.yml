@@ -3,16 +3,8 @@ name: Security audit
 on:
   push:
     branches: [master]
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - .github/workflows/audit.yml
   pull_request:
     branches: [master]
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - .github/workflows/audit.yml
   schedule:
     - cron: "17 3 * * 1"
   workflow_dispatch:

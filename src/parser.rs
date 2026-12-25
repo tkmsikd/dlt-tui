@@ -34,6 +34,8 @@ pub struct DltMessage {
     pub apid: Option<String>,
     pub ctid: Option<String>,
     pub log_level: Option<LogLevel>,
+    /// Message ID from a non-verbose log/trace payload, when present.
+    pub message_id: Option<u32>,
     payload_text: OnceLock<Box<str>>,
     payload_raw: Box<[u8]>,
     payload_text_format: PayloadTextFormat,
@@ -55,6 +57,7 @@ impl DltMessage {
             apid,
             ctid,
             log_level,
+            message_id: None,
             payload_text: OnceLock::new(),
             payload_raw: payload_raw.into_boxed_slice(),
             payload_text_format: PayloadTextFormat::Plain,
@@ -63,6 +66,11 @@ impl DltMessage {
 
     fn with_verbose_payload(mut self, noar: u8, msbf: bool) -> Self {
         self.payload_text_format = PayloadTextFormat::Verbose { noar, msbf };
+        self
+    }
+
+    fn with_message_id(mut self, message_id: u32) -> Self {
+        self.message_id = Some(message_id);
         self
     }
 
@@ -107,6 +115,7 @@ impl PartialEq for DltMessage {
             && self.apid == other.apid
             && self.ctid == other.ctid
             && self.log_level == other.log_level
+            && self.message_id == other.message_id
             && self.payload_raw == other.payload_raw
             && self.payload_text_format == other.payload_text_format
     }
@@ -117,6 +126,7 @@ pub enum ParseError {
     Incomplete(usize),
     InvalidMagicNumber,
     InvalidHeader,
+    ShortMessageId(usize),
     Unknown,
 }
 
@@ -522,6 +532,8 @@ pub fn parse_dlt_message(input: &[u8]) -> Result<(&[u8], DltMessage), ParseError
     let mut msg_log_level = None;
     let mut is_verbose = false;
     let mut noar: u8 = 0;
+    let mut message_type = None;
+    let mut message_id = None;
 
     let payload_start = expected_remaining.saturating_sub(consumed_extra);
     let mut actual_payload_len = payload_start;
@@ -547,6 +559,7 @@ pub fn parse_dlt_message(input: &[u8]) -> Result<(&[u8], DltMessage), ParseError
         // Bits 4-7: MTIN (Message Type Info, meaning depends on MSTP)
         is_verbose = (msin & 0x01) != 0;
         let mstp = (msin >> 1) & 0x07;
+        message_type = Some(mstp);
 
         if mstp == 0 {
             // MSTP = 0: DLT_TYPE_LOG
@@ -563,6 +576,26 @@ pub fn parse_dlt_message(input: &[u8]) -> Result<(&[u8], DltMessage), ParseError
             }
         }
         actual_payload_len -= 10;
+    }
+
+    // Non-verbose log/trace messages carry a 4-byte Message ID before the
+    // application payload. The byte order follows the MSBF flag. Control
+    // messages have a different payload layout and remain untouched.
+    if !is_verbose && message_type.is_none_or(|message_type| message_type <= 2) {
+        if actual_payload_len < 4 {
+            // The complete frame is present, so recovery can use its declared boundary.
+            return Err(ParseError::ShortMessageId(
+                len as usize + if has_storage_header { 16 } else { 0 },
+            ));
+        }
+        let id_bytes = &input[..4];
+        message_id = Some(if msbf {
+            u32::from_be_bytes(id_bytes.try_into().expect("four-byte message ID"))
+        } else {
+            u32::from_le_bytes(id_bytes.try_into().expect("four-byte message ID"))
+        });
+        input = &input[4..];
+        actual_payload_len -= 4;
     }
 
     // 4. Payload extract
@@ -586,6 +619,9 @@ pub fn parse_dlt_message(input: &[u8]) -> Result<(&[u8], DltMessage), ParseError
         payload_bytes.to_vec(),
     )
     .with_timestamp_domain(timestamp_domain);
+    if let Some(message_id) = message_id {
+        message = message.with_message_id(message_id);
+    }
     if is_verbose && noar > 0 {
         message = message.with_verbose_payload(noar, msbf);
     }
@@ -654,6 +690,10 @@ pub fn parse_all_messages(data: &[u8]) -> (Vec<DltMessage>, usize) {
                 messages.push(msg);
                 input = remaining;
             }
+            Err(ParseError::ShortMessageId(frame_len)) => {
+                skipped_bytes += frame_len;
+                input = &input[frame_len..];
+            }
             Err(ParseError::Incomplete(_)) => {
                 if input.len() > 1
                     && let Some(pos) = find_next_complete_message(&input[1..])
@@ -712,7 +752,7 @@ mod tests {
         payload: &[u8],
         verbose: bool,
         log_level_mtin: u8,
-        _msbf: bool,
+        msbf: bool,
     ) -> Vec<u8> {
         let mut msg = Vec::new();
 
@@ -723,14 +763,14 @@ mod tests {
         msg.extend_from_slice(b"ECU1"); // ECU ID
 
         // 2. Standard Header (4 bytes)
-        // HTYP: UEH=1 (bit0), MSBF=0 (bit1), WEID=0, WSID=0, WTMS=0, VERS=1 (bits 5-7)
-        // => 0b00100001 = 0x21
-        let htyp: u8 = 0x21;
+        // HTYP: UEH=1 (bit0), optional MSBF (bit1), VERS=1 (bits 5-7)
+        let htyp: u8 = 0x21 | if msbf { 0x02 } else { 0 };
         msg.push(htyp);
         msg.push(0x00); // MCNT
 
-        // LEN = Standard Header (4) + Extended Header (10) + Payload
-        let total_len: u16 = 4 + 10 + payload.len() as u16;
+        // LEN = Standard Header (4) + Extended Header (10) + optional Message ID + Payload
+        let message_id_len = if verbose { 0 } else { 4 };
+        let total_len: u16 = 4 + 10 + message_id_len + payload.len() as u16;
         msg.extend_from_slice(&total_len.to_be_bytes()); // BIG ENDIAN per spec
 
         // 3. Extended Header (10 bytes)
@@ -742,7 +782,17 @@ mod tests {
         msg.extend_from_slice(b"APP1"); // APID
         msg.extend_from_slice(b"CTX1"); // CTID
 
-        // 4. Payload
+        // 4. Message ID for non-verbose log messages
+        if !verbose {
+            let message_id = 0x1234_5678u32;
+            if msbf {
+                msg.extend_from_slice(&message_id.to_be_bytes());
+            } else {
+                msg.extend_from_slice(&message_id.to_le_bytes());
+            }
+        }
+
+        // 5. Application payload
         msg.extend_from_slice(payload);
 
         msg
@@ -812,6 +862,7 @@ mod tests {
         assert_eq!(msg.apid, Some("APP1".to_string()));
         assert_eq!(msg.ctid, Some("CTX1".to_string()));
         assert_eq!(msg.log_level, Some(LogLevel::Info));
+        assert_eq!(msg.message_id, Some(0x1234_5678));
         assert_eq!(msg.timestamp_domain, TimestampDomain::StorageAbsolute);
         assert_eq!(msg.payload_text(), "Hello DLT");
         assert!(msg.payload_text_is_initialized());
@@ -953,9 +1004,9 @@ mod tests {
         // => 0b00111101 = 0x3D
         msg_bytes.push(0x3D);
         msg_bytes.push(0x00); // MCNT
-        // LEN = StdHdr(4) + WEID(4) + WSID(4) + WTMS(4) + ExtHdr(10) + Payload
+        // LEN = StdHdr(4) + WEID(4) + WSID(4) + WTMS(4) + ExtHdr(10) + Message ID + Payload
         let payload_data = b"Real IVI log";
-        let total_len: u16 = 4 + 4 + 4 + 4 + 10 + payload_data.len() as u16;
+        let total_len: u16 = 4 + 4 + 4 + 4 + 10 + 4 + payload_data.len() as u16;
         msg_bytes.extend_from_slice(&total_len.to_be_bytes());
 
         // Optional fields
@@ -970,7 +1021,8 @@ mod tests {
         msg_bytes.extend_from_slice(b"VRBT");
         msg_bytes.extend_from_slice(b"BOOT");
 
-        // Payload (non-verbose)
+        // Message ID and payload (non-verbose)
+        msg_bytes.extend_from_slice(&0x0102_0304u32.to_le_bytes());
         msg_bytes.extend_from_slice(payload_data);
 
         let (remaining, msg) = parse_dlt_message(&msg_bytes).expect("Parsing failed");
@@ -980,7 +1032,82 @@ mod tests {
         assert_eq!(msg.apid, Some("VRBT".to_string()));
         assert_eq!(msg.ctid, Some("BOOT".to_string()));
         assert_eq!(msg.log_level, Some(LogLevel::Info));
+        assert_eq!(msg.message_id, Some(0x0102_0304));
         assert_eq!(msg.payload_text(), "Real IVI log");
+    }
+
+    #[test]
+    fn test_parse_non_verbose_message_id_respects_big_endian_payload_order() {
+        let data = build_spec_message_with_options(b"BE payload", false, 4, true);
+
+        let (_, msg) = parse_dlt_message(&data).expect("Parsing failed");
+
+        assert_eq!(msg.message_id, Some(0x1234_5678));
+        assert_eq!(msg.payload_raw(), b"BE payload");
+        assert_eq!(msg.payload_text(), "BE payload");
+    }
+
+    #[test]
+    fn test_non_verbose_message_id_without_extended_header() {
+        for (htyp, id_bytes) in [
+            (0x20, [0x78, 0x56, 0x34, 0x12]),
+            (0x22, [0x12, 0x34, 0x56, 0x78]),
+        ] {
+            let mut frame = vec![htyp, 0, 0, 13];
+            frame.extend_from_slice(&id_bytes);
+            frame.extend_from_slice(b"Hello");
+            let (remaining, message) = parse_dlt_message(&frame).unwrap();
+            assert!(remaining.is_empty());
+            assert_eq!(message.message_id, Some(0x1234_5678));
+            assert_eq!(message.payload_raw(), b"Hello");
+            assert_eq!(message.apid, None);
+        }
+    }
+
+    #[test]
+    fn test_non_verbose_headerless_message_requires_four_id_bytes() {
+        let incomplete_id = [0x20, 0, 0, 7, 1, 2, 3];
+        assert_eq!(
+            parse_dlt_message(&incomplete_id).unwrap_err(),
+            ParseError::ShortMessageId(7)
+        );
+        let id_only = [0x20, 0, 0, 8, 1, 2, 3, 4];
+        let (_, message) = parse_dlt_message(&id_only).unwrap();
+        assert_eq!(message.message_id, Some(0x0403_0201));
+        assert!(message.payload_raw().is_empty());
+    }
+
+    #[test]
+    fn test_parse_all_recovers_after_short_message_id() {
+        let malformed = [0x20, 0, 0, 7, 1, 2, 3];
+        let valid = b"\x20\x00\x00\x0d\x78\x56\x34\x12Hello";
+        for storage in [false, true] {
+            let mut data = Vec::new();
+            if storage {
+                data.extend_from_slice(b"DLT\x01");
+                data.extend_from_slice(&[0; 12]);
+            }
+            data.extend_from_slice(&malformed);
+            let skipped_expected = data.len();
+            data.extend_from_slice(valid);
+            let (messages, skipped) = parse_all_messages(&data);
+            assert_eq!(skipped, skipped_expected);
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].message_id, Some(0x1234_5678));
+            assert_eq!(messages[0].payload_raw(), b"Hello");
+        }
+    }
+
+    #[test]
+    fn test_control_non_verbose_payload_is_not_treated_as_message_id() {
+        let mut data = build_spec_message_with_options(b"trace payload", false, 4, false);
+        // MSIN: non-verbose control message (MSTP=3), not a log or trace message.
+        data[20] = 0x46;
+
+        let (_, msg) = parse_dlt_message(&data).expect("Parsing failed");
+
+        assert_eq!(msg.message_id, None);
+        assert_eq!(msg.payload_raw(), b"\x78\x56\x34\x12trace payload");
     }
 
     #[test]
@@ -1388,16 +1515,17 @@ mod tests {
     fn test_parse_without_storage_header() {
         // Build a DLT message WITHOUT storage header
         let mut msg = Vec::new();
-        // Standard Header: HTYP=0x21 (UEH=1, VERS=1), MCNT=0, LEN=4+10+5=19
+        // Standard Header: HTYP=0x21 (UEH=1, VERS=1), MCNT=0, LEN=4+10+4+5=23
         msg.push(0x21);
         msg.push(0x00);
-        msg.extend_from_slice(&19u16.to_be_bytes());
+        msg.extend_from_slice(&23u16.to_be_bytes());
         // Extended Header: MSIN=0x40 (Info, non-verbose), NOAR=1, APID, CTID
         msg.push(0x40);
         msg.push(1);
         msg.extend_from_slice(b"APP1");
         msg.extend_from_slice(b"CTX1");
-        // Payload
+        // Message ID and payload
+        msg.extend_from_slice(&0x0102_0304u32.to_le_bytes());
         msg.extend_from_slice(b"Hello");
 
         let (remaining, parsed) =
@@ -1425,7 +1553,7 @@ mod tests {
         // HTYP: UEH=1, WEID=1, VERS=1 => 0x25
         msg.push(0x25);
         msg.push(0x00); // MCNT
-        let total_len: u16 = 4 + 4 + 10 + 5; // StdHdr + WEID + ExtHdr + Payload = 23
+        let total_len: u16 = 4 + 4 + 10 + 4 + 5; // StdHdr + WEID + ExtHdr + Message ID + Payload = 27
         msg.extend_from_slice(&total_len.to_be_bytes());
         // WEID: ECU ID
         msg.extend_from_slice(b"TCP1");
@@ -1434,7 +1562,8 @@ mod tests {
         msg.push(1); // NOAR
         msg.extend_from_slice(b"APP2");
         msg.extend_from_slice(b"CTX2");
-        // Payload
+        // Message ID and payload
+        msg.extend_from_slice(&0x0102_0304u32.to_le_bytes());
         msg.extend_from_slice(b"World");
 
         let (remaining, parsed) = parse_dlt_message(&msg).expect("Should parse");
@@ -1450,7 +1579,7 @@ mod tests {
         // HTYP: UEH=1, WTMS=1, VERS=1 => 0x31
         msg.push(0x31);
         msg.push(0x00);
-        let total_len: u16 = 4 + 4 + 10 + 5;
+        let total_len: u16 = 4 + 4 + 10 + 4 + 5;
         msg.extend_from_slice(&total_len.to_be_bytes());
         // Standard-header timestamp is big-endian and measured in 0.1 ms.
         msg.extend_from_slice(&1_234_567u32.to_be_bytes());
@@ -1458,6 +1587,7 @@ mod tests {
         msg.push(1);
         msg.extend_from_slice(b"APP1");
         msg.extend_from_slice(b"CTX1");
+        msg.extend_from_slice(&0x0102_0304u32.to_le_bytes());
         msg.extend_from_slice(b"Hello");
 
         let (remaining, parsed) = parse_dlt_message(&msg).expect("Should parse");

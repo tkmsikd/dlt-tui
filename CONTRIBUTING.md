@@ -49,7 +49,7 @@ cargo package --locked
 git clone https://github.com/tkmsikd/dlt-tui.git
 cd dlt-tui
 cargo build
-cargo test
+cargo test --all-targets --locked
 ```
 
 ### Generating sample DLT files for testing

@@ -1,17 +1,22 @@
 use crate::explorer::{self, FileEntry};
+use crate::exporter::InvestigationWindow;
 use crate::parser::DltMessage;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 const LOG_CHANNEL_CAPACITY: usize = 256;
 const MAX_LOGS_PER_TICK: usize = 1024;
 const MAX_FILTER_CONFIG_BYTES: u64 = 1_048_576;
 static CONFIG_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
+
+fn replace_config_file(temp_path: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::rename(temp_path, destination)
+}
 
 #[derive(Debug, PartialEq, Clone)]
 pub enum AppScreen {
@@ -39,6 +44,7 @@ pub enum FilterInputMode {
     AppId,
     CtxId,
     MinLevel,
+    InvestigationWindow,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +70,7 @@ struct ExportJob {
     indices: Vec<usize>,
     cursor: usize,
     writer: Option<crate::exporter::TextWriter>,
-    investigation: bool,
+    investigation_anchor_us: Option<u64>,
     completed: bool,
 }
 
@@ -154,6 +160,7 @@ pub struct App {
     skipped_bytes_shared: Option<Arc<AtomicUsize>>,
     tcp_error: Option<Arc<Mutex<Option<String>>>>,
     file_errors: Option<Arc<Mutex<Vec<String>>>>,
+    load_cancel: Option<Arc<AtomicBool>>,
     file_error_count: usize,
     /// BUG-1: Generation counter incremented on every apply_filter() call.
     /// on_tick() only appends new indices if filter_generation hasn't changed.
@@ -207,6 +214,7 @@ impl App {
             skipped_bytes_shared: None,
             tcp_error: None,
             file_errors: None,
+            load_cancel: None,
             file_error_count: 0,
             filter_generation: 0,
             text_regex_cache: None,
@@ -265,7 +273,7 @@ impl App {
                 std::io::Write::write_all(&mut temp, content.as_bytes())?;
                 temp.sync_all()?;
                 drop(temp);
-                std::fs::rename(&temp_path, destination)
+                replace_config_file(&temp_path, destination)
             })();
             match save_result {
                 Ok(()) => {
@@ -305,6 +313,7 @@ impl App {
     }
 
     pub fn load_files(&mut self, paths: Vec<PathBuf>) -> std::io::Result<()> {
+        self.cancel_loading();
         self.cancel_export();
         self.logs.clear();
         self.daemon_clock_state.clear();
@@ -330,9 +339,14 @@ impl App {
 
         let file_errors = Arc::new(Mutex::new(Vec::new()));
         self.file_errors = Some(Arc::clone(&file_errors));
+        let load_cancel = Arc::new(AtomicBool::new(false));
+        self.load_cancel = Some(Arc::clone(&load_cancel));
 
         std::thread::spawn(move || {
             for (source_index, path) in paths.into_iter().enumerate() {
+                if load_cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 let stream = match crate::fs_reader::open_dlt_stream(&path) {
                     Ok(s) => s,
                     Err(e) => {
@@ -349,7 +363,12 @@ impl App {
                 let stream_result = crate::tcp_client::stream_from_reader_with_handler(
                     stream,
                     Arc::clone(&skipped_shared),
+                    &load_cancel,
                     |message| {
+                        if load_cancel.load(Ordering::Relaxed) {
+                            receiver_open = false;
+                            return false;
+                        }
                         source_message_number += 1;
                         let sent = tx
                             .send(LogEntry::new_with_shared_source(
@@ -822,8 +841,22 @@ impl App {
                         if let Some(ref shared) = self.skipped_bytes_shared {
                             self.skipped_bytes = shared.load(Ordering::Relaxed);
                         }
+                        if self.error_message.is_none()
+                            && self.connection_info.is_none()
+                            && self.logs.is_empty()
+                        {
+                            self.error_message = if self.skipped_bytes > 0 {
+                                Some(format!(
+                                    "No DLT messages found (skipped {} bytes)",
+                                    self.skipped_bytes
+                                ))
+                            } else {
+                                Some("No DLT messages found in selected files".to_string())
+                            };
+                        }
                         self.skipped_bytes_shared = None;
                         self.log_receiver = None;
+                        self.load_cancel = None;
                         break;
                     }
                 }
@@ -1120,6 +1153,17 @@ impl App {
                             }
                             self.filter.min_level = level;
                         }
+                        FilterInputMode::InvestigationWindow => {
+                            if let Some(window) =
+                                input.as_deref().and_then(InvestigationWindow::parse)
+                            {
+                                self.export_investigation_to(Path::new("."), window);
+                            } else {
+                                self.error_message =
+                                    Some("Use before,after seconds (0-86400 each)".into());
+                            }
+                            return;
+                        }
                     }
                     self.begin_filter();
                     if was_cleared {
@@ -1201,7 +1245,11 @@ impl App {
                 self.on_export();
             }
             KeyCode::Char('I') if self.screen == AppScreen::LogViewer => {
-                self.export_investigation_to(Path::new("."));
+                self.export_investigation_to(Path::new("."), InvestigationWindow::default());
+            }
+            KeyCode::Char('i') if self.screen == AppScreen::LogViewer => {
+                self.filter_input_mode = Some(FilterInputMode::InvestigationWindow);
+                self.filter_input.clear();
             }
             KeyCode::Char('S') if self.screen == AppScreen::LogViewer => {
                 self.save_filter_config();
@@ -1311,6 +1359,7 @@ impl App {
     }
 
     pub fn connect_tcp(&mut self, addr: &str) {
+        self.cancel_loading();
         self.cancel_export();
         self.logs.clear();
         self.daemon_clock_state.clear();
@@ -1340,13 +1389,21 @@ impl App {
         // BUG-5: shared error state so background thread can report connection failures
         let tcp_error = Arc::new(Mutex::new(None));
         self.tcp_error = Some(Arc::clone(&tcp_error));
+        let load_cancel = Arc::new(AtomicBool::new(false));
+        self.load_cancel = Some(Arc::clone(&load_cancel));
 
         let addr_owned = addr.to_string();
         std::thread::spawn(move || {
             if let Err(e) = crate::tcp_client::stream_from_tcp_with_handler(
                 &addr_owned,
                 skipped_shared,
-                |message| tx.send(LogEntry::new(message, None, 0)).is_ok(),
+                &load_cancel,
+                |message| {
+                    if load_cancel.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    tx.send(LogEntry::new(message, None, 0)).is_ok()
+                },
             ) && let Ok(mut guard) = tcp_error.lock()
             {
                 *guard = Some(e.to_string());
@@ -1373,7 +1430,11 @@ impl App {
         self.start_export(Path::new(""), self.filtered_log_indices.clone(), None);
     }
 
-    pub(crate) fn export_investigation_to(&mut self, directory: &Path) {
+    pub(crate) fn export_investigation_to(
+        &mut self,
+        directory: &Path,
+        window: InvestigationWindow,
+    ) {
         use crate::exporter::Investigation;
 
         if self.export_job.is_some() {
@@ -1392,7 +1453,7 @@ impl App {
             self.error_message = Some("Select a log entry first".to_string());
             return;
         };
-        let Some(mut investigation) = Investigation::select(&self.logs, anchor) else {
+        let Some(mut investigation) = Investigation::select(&self.logs, anchor, window) else {
             self.error_message = Some("Select a file log with a known timestamp".to_string());
             return;
         };
@@ -1440,7 +1501,9 @@ impl App {
                         indices,
                         cursor: 0,
                         writer: Some(writer),
-                        investigation: investigation.is_some(),
+                        investigation_anchor_us: investigation
+                            .as_ref()
+                            .map(|report| self.logs[report.anchor].message.timestamp_us),
                         completed: false,
                     });
                     self.export_progress = Some((0, count));
@@ -1464,6 +1527,12 @@ impl App {
         }
     }
 
+    fn cancel_loading(&mut self) {
+        if let Some(cancel) = self.load_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn process_export_chunk(&mut self) {
         let Some(mut job) = self.export_job.take() else {
             return;
@@ -1479,8 +1548,8 @@ impl App {
                 return;
             };
             let writer = job.writer.as_mut().expect("active export has a writer");
-            let result = if job.investigation {
-                writer.write_investigation_entry(entry)
+            let result = if let Some(anchor_us) = job.investigation_anchor_us {
+                writer.write_investigation_entry(entry, anchor_us)
             } else {
                 writer.write_message(&entry.message)
             };
@@ -2835,6 +2904,33 @@ mod tests {
     }
 
     #[test]
+    fn investigation_custom_window_input_does_not_change_filters() {
+        let mut app = App::new();
+        app.screen = AppScreen::LogViewer;
+        app.filter.text = Some("original".into());
+        let filter = app.filter.clone();
+        app.handle_key(make_key(KeyCode::Char('i')), 100);
+        assert_eq!(
+            app.filter_input_mode,
+            Some(FilterInputMode::InvestigationWindow)
+        );
+        app.handle_key(make_key(KeyCode::Char('9')), 100);
+        app.handle_key(make_key(KeyCode::Esc), 100);
+        assert_eq!(app.filter_input_mode, None);
+        app.handle_key(make_key(KeyCode::Char('i')), 100);
+        for c in "120,30".chars() {
+            app.handle_key(make_key(KeyCode::Char(c)), 100);
+        }
+        app.handle_key(make_key(KeyCode::Enter), 100);
+        assert_eq!(
+            app.error_message.as_deref(),
+            Some("Select a log entry first")
+        );
+        assert_eq!(app.filter, filter);
+        assert!(app.export_job.is_none());
+    }
+
+    #[test]
     fn test_export_writes_logs_incrementally_and_finishes() {
         let temp_dir = tempfile::tempdir().unwrap();
         let path = temp_dir.path().join("export.txt");
@@ -2849,7 +2945,7 @@ mod tests {
             indices,
             cursor: 0,
             writer: Some(writer),
-            investigation: false,
+            investigation_anchor_us: None,
             completed: false,
         });
         app.export_progress = Some((0, MAX_LOGS_PER_TICK + 1));
@@ -2931,6 +3027,136 @@ mod tests {
         let error = app.error_message.as_deref().unwrap_or_default();
         assert!(error.starts_with("Failed to load "));
         assert!(error.contains("missing.dlt"));
+    }
+
+    #[test]
+    fn test_empty_file_reports_no_dlt_messages() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("empty.dlt");
+        std::fs::write(&path, []).unwrap();
+        let mut app = App::new();
+
+        app.load_files(vec![path]).unwrap();
+        for _ in 0..100 {
+            app.on_tick();
+            if !app.is_loading {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        assert_eq!(
+            app.error_message.as_deref(),
+            Some("No DLT messages found in selected files")
+        );
+    }
+
+    #[test]
+    fn test_corrupt_file_reports_skipped_bytes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("corrupt.dlt");
+        std::fs::write(&path, b"not a DLT file").unwrap();
+        let mut app = App::new();
+
+        app.load_files(vec![path]).unwrap();
+        for _ in 0..100 {
+            app.on_tick();
+            if !app.is_loading {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let error = app.error_message.as_deref().unwrap_or_default();
+        assert!(error.starts_with("No DLT messages found (skipped "));
+        assert!(error.ends_with(" bytes)"));
+    }
+
+    #[test]
+    fn test_config_replacement_preserves_new_content_when_destination_exists() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let destination = temp_dir.path().join(".dlt-tui.toml");
+        let temporary = temp_dir.path().join(".dlt-tui.toml.1.tmp");
+        std::fs::write(&destination, b"old = true\n").unwrap();
+        std::fs::write(&temporary, b"new = true\n").unwrap();
+
+        replace_config_file(&temporary, &destination).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(destination).unwrap(),
+            "new = true\n"
+        );
+        assert!(!temporary.exists());
+    }
+
+    #[test]
+    fn test_config_replacement_failure_keeps_existing_destination() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let destination = temp_dir.path().join(".dlt-tui.toml");
+        let missing = temp_dir.path().join("missing.tmp");
+        std::fs::write(&destination, b"old = true\n").unwrap();
+
+        assert!(replace_config_file(&missing, &destination).is_err());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"old = true\n");
+    }
+
+    #[test]
+    fn test_replacing_a_load_cancels_the_previous_worker() {
+        let mut app = App::new();
+        let previous = Arc::new(AtomicBool::new(false));
+        app.load_cancel = Some(Arc::clone(&previous));
+
+        app.cancel_loading();
+
+        assert!(previous.load(Ordering::Relaxed));
+        assert!(app.load_cancel.is_none());
+    }
+
+    #[test]
+    fn replacing_tcp_load_closes_connection_without_valid_messages() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            sync::mpsc,
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let short_id: &[u8] = &[0x20, 0, 0, 7, 1, 2, 3];
+        for bytes in [short_id, &[][..]] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.write_all(bytes).unwrap();
+                ready_tx.send(()).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream.read(&mut [0; 1])
+            });
+
+            let mut app = App::new();
+            app.connect_tcp(&address.to_string());
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let skipped = Arc::clone(app.skipped_bytes_shared.as_ref().unwrap());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while skipped.load(Ordering::Relaxed) < bytes.len() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(skipped.load(Ordering::Relaxed), bytes.len());
+            app.load_files(Vec::new()).unwrap();
+            assert_eq!(
+                server
+                    .join()
+                    .unwrap()
+                    .expect("old TCP connection stayed open"),
+                0
+            );
+            assert!(app.connection_info.is_none());
+            assert!(app.logs.is_empty());
+        }
     }
 
     #[test]

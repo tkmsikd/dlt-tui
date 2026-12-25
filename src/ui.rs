@@ -307,7 +307,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                     .split(chunks[0]);
 
                 let meta_text = format!(
-                    "Timestamp: {} ({} μs, {:?})\nECU ID: {}\nAPP ID: {}\nCTX ID: {}\nSource: {}\nLevel: {:?}\n\nPayload Default Text: \n{}",
+                    "Timestamp: {} ({} μs, {:?})\nECU ID: {}\nAPP ID: {}\nCTX ID: {}\nSource: {}\nLevel: {:?}\nMessage ID: {}\n\nPayload Default Text: \n{}",
                     format_message_timestamp(log),
                     log.timestamp_us,
                     log.timestamp_domain,
@@ -316,6 +316,8 @@ pub fn draw(f: &mut Frame, app: &App) {
                     log.ctid.as_deref().unwrap_or("-"),
                     entry.source_identity(),
                     log.log_level,
+                    log.message_id
+                        .map_or_else(|| "-".to_string(), |id| format!("0x{id:08X}")),
                     log.payload_text()
                 );
 
@@ -463,6 +465,9 @@ pub fn draw(f: &mut Frame, app: &App) {
                 crate::app::FilterInputMode::AppId => "Filter APP ID",
                 crate::app::FilterInputMode::CtxId => "Filter CTX ID",
                 crate::app::FilterInputMode::MinLevel => "Filter Min Level (F/E/W/I/D/V)",
+                crate::app::FilterInputMode::InvestigationWindow => {
+                    "Investigation before,after (seconds; 0-86400 each)"
+                }
             };
             string = format!("{}: {}_", prefix, app.filter_input);
         }

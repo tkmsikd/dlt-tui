@@ -2,7 +2,7 @@ use std::io::{self, Read};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc::Sender,
 };
 use std::time::Duration;
@@ -16,23 +16,30 @@ const MAX_BUFFER_SIZE: usize = 10 * 1024 * 1024; // 10MB — prevents OOM from u
 /// The connection runs on the calling thread (intended to be spawned in a background thread).
 /// Each resolved endpoint times out after 5 seconds if it is unreachable.
 pub fn stream_from_tcp(addr: &str, tx: Sender<DltMessage>) -> io::Result<()> {
-    stream_from_tcp_with_handler(addr, Arc::new(AtomicUsize::new(0)), |msg| {
-        tx.send(msg).is_ok()
-    })
+    stream_from_tcp_with_handler(
+        addr,
+        Arc::new(AtomicUsize::new(0)),
+        &AtomicBool::new(false),
+        |msg| tx.send(msg).is_ok(),
+    )
 }
 
 /// Connects to a dlt-daemon TCP socket and streams parsed messages to a handler.
 pub fn stream_from_tcp_with_handler<F>(
     addr: &str,
     skipped_bytes: Arc<AtomicUsize>,
+    cancel: &AtomicBool,
     on_message: F,
 ) -> io::Result<()>
 where
     F: FnMut(DltMessage) -> bool,
 {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let stream = connect_with_timeout(addr, CONNECT_TIMEOUT)?;
     stream.set_read_timeout(Some(Duration::from_millis(100)))?;
-    stream_from_reader_inner(stream, Some(skipped_bytes), on_message)
+    stream_from_reader_inner(stream, Some(skipped_bytes), cancel, on_message)
 }
 
 fn connect_with_timeout<A: ToSocketAddrs>(addr: A, timeout: Duration) -> io::Result<TcpStream> {
@@ -66,7 +73,9 @@ where
 /// Reads DLT messages from any `Read` source and sends them through the channel.
 /// Handles both formats: with and without Storage Header.
 pub fn stream_from_reader<R: Read>(mut reader: R, tx: Sender<DltMessage>) -> io::Result<()> {
-    stream_from_reader_inner(&mut reader, None, |msg| tx.send(msg).is_ok())
+    stream_from_reader_inner(&mut reader, None, &AtomicBool::new(false), |msg| {
+        tx.send(msg).is_ok()
+    })
 }
 
 /// Like `stream_from_reader`, but also reports bytes skipped during parser recovery.
@@ -75,25 +84,32 @@ pub fn stream_from_reader_with_skipped<R: Read>(
     tx: Sender<DltMessage>,
     skipped_bytes: Arc<AtomicUsize>,
 ) -> io::Result<()> {
-    stream_from_reader_inner(&mut reader, Some(skipped_bytes), |msg| tx.send(msg).is_ok())
+    stream_from_reader_inner(
+        &mut reader,
+        Some(skipped_bytes),
+        &AtomicBool::new(false),
+        |msg| tx.send(msg).is_ok(),
+    )
 }
 
 /// Streams messages to a caller-provided handler.
-/// Returning `false` from the handler stops parsing cleanly.
+/// Cancellation or returning `false` from the handler stops parsing cleanly.
 pub fn stream_from_reader_with_handler<R: Read, F>(
     mut reader: R,
     skipped_bytes: Arc<AtomicUsize>,
+    cancel: &AtomicBool,
     on_message: F,
 ) -> io::Result<()>
 where
     F: FnMut(DltMessage) -> bool,
 {
-    stream_from_reader_inner(&mut reader, Some(skipped_bytes), on_message)
+    stream_from_reader_inner(&mut reader, Some(skipped_bytes), cancel, on_message)
 }
 
 fn stream_from_reader_inner<R: Read, F>(
     mut reader: R,
     skipped_bytes: Option<Arc<AtomicUsize>>,
+    cancel: &AtomicBool,
     mut on_message: F,
 ) -> io::Result<()>
 where
@@ -107,6 +123,9 @@ where
         .unwrap_or(0);
 
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let (reached_eof, terminal_error) = match reader.read(&mut read_buf) {
             Ok(0) => (true, None),
             Ok(n) => {
@@ -130,6 +149,9 @@ where
         // Try to parse as many messages as possible from the buffer
         let mut consumed = 0;
         loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             let remaining = &buffer[consumed..];
             if remaining.is_empty() {
                 break;
@@ -140,6 +162,13 @@ where
                     consumed += remaining.len() - leftover.len();
                     if !on_message(msg) {
                         return Ok(());
+                    }
+                }
+                Err(parser::ParseError::ShortMessageId(frame_len)) => {
+                    consumed += frame_len;
+                    total_skipped += frame_len;
+                    if let Some(skipped_bytes) = &skipped_bytes {
+                        skipped_bytes.store(total_skipped, Ordering::Relaxed);
                     }
                 }
                 Err(parser::ParseError::Incomplete(_)) => {
@@ -316,7 +345,7 @@ mod tests {
         // Standard Header
         msg.push(0x21); // HTYP: UEH=1, VERS=1
         msg.push(0x00); // MCNT
-        let total_len: u16 = 4 + 10 + payload.len() as u16;
+        let total_len: u16 = 4 + 10 + 4 + payload.len() as u16;
         msg.extend_from_slice(&total_len.to_be_bytes()); // BIG ENDIAN per spec
         // Extended Header (10 bytes)
         // MSIN: verbose=0, MSTP=0(Log), MTIN=4(Info) => (4 << 4) = 0x40
@@ -324,7 +353,8 @@ mod tests {
         msg.push(1); // NOAR
         msg.extend_from_slice(b"APP1");
         msg.extend_from_slice(b"CTX1");
-        // Payload
+        // Message ID and payload
+        msg.extend_from_slice(&0x0102_0304u32.to_le_bytes());
         msg.extend_from_slice(payload);
         msg
     }
@@ -333,12 +363,13 @@ mod tests {
         let mut msg = Vec::new();
         msg.push(0x21); // HTYP: UEH=1, VERS=1
         msg.push(0x00); // MCNT
-        let total_len: u16 = 4 + 10 + payload.len() as u16;
+        let total_len: u16 = 4 + 10 + 4 + payload.len() as u16;
         msg.extend_from_slice(&total_len.to_be_bytes());
         msg.push(0x40); // MSIN: non-verbose Info log
         msg.push(1); // NOAR
         msg.extend_from_slice(b"APP1");
         msg.extend_from_slice(b"CTX1");
+        msg.extend_from_slice(&0x0102_0304u32.to_le_bytes());
         msg.extend_from_slice(payload);
         msg
     }
@@ -361,12 +392,13 @@ mod tests {
         let mut data = Vec::new();
         data.push(0x31); // HTYP: UEH=1, WTMS=1, VERS=1
         data.push(0x00);
-        data.extend_from_slice(&23u16.to_be_bytes());
+        data.extend_from_slice(&27u16.to_be_bytes());
         data.extend_from_slice(&42_000u32.to_be_bytes());
         data.push(0x40);
         data.push(1);
         data.extend_from_slice(b"APP1");
         data.extend_from_slice(b"CTX1");
+        data.extend_from_slice(&0x0102_0304u32.to_le_bytes());
         data.extend_from_slice(b"Hello");
         let (tx, rx) = mpsc::channel();
 
@@ -497,10 +529,15 @@ mod tests {
         let skipped_bytes = Arc::new(AtomicUsize::new(11));
         let mut received = 0;
 
-        stream_from_reader_with_handler(Cursor::new(data), Arc::clone(&skipped_bytes), |_| {
-            received += 1;
-            false
-        })
+        stream_from_reader_with_handler(
+            Cursor::new(data),
+            Arc::clone(&skipped_bytes),
+            &AtomicBool::new(false),
+            |_| {
+                received += 1;
+                false
+            },
+        )
         .unwrap();
 
         assert_eq!(received, 1);
@@ -514,7 +551,7 @@ mod tests {
         outer_payload.extend_from_slice(&embedded);
         outer_payload.extend_from_slice(b"After");
         let outer = build_dlt_message_without_storage_header(&outer_payload);
-        let split = 14 + b"Before".len() + embedded.len();
+        let split = 18 + b"Before".len() + embedded.len();
         let reader = ScriptedReader {
             steps: VecDeque::from([
                 Ok(outer[..split].to_vec()),
@@ -541,7 +578,7 @@ mod tests {
         outer_payload.extend_from_slice(&embedded);
         outer_payload.extend_from_slice(b"After");
         let outer = build_dlt_message_without_storage_header(&outer_payload);
-        let split = 14 + b"Before".len() + embedded.len();
+        let split = 18 + b"Before".len() + embedded.len();
         let reader = ScriptedReader {
             steps: VecDeque::from([
                 Ok(outer[..split].to_vec()),
@@ -568,7 +605,7 @@ mod tests {
         full_payload.extend_from_slice(&embedded);
         full_payload.extend_from_slice(b"Missing tail");
         let mut truncated_outer = build_dlt_message_without_storage_header(&full_payload);
-        truncated_outer.truncate(14 + b"Before".len() + embedded.len());
+        truncated_outer.truncate(18 + b"Before".len() + embedded.len());
         let (tx, rx) = mpsc::channel();
         let skipped_bytes = Arc::new(AtomicUsize::new(0));
 
@@ -580,7 +617,7 @@ mod tests {
         .unwrap();
 
         let messages: Vec<_> = rx.try_iter().collect();
-        assert_eq!(skipped_bytes.load(Ordering::Relaxed), 20);
+        assert_eq!(skipped_bytes.load(Ordering::Relaxed), 24);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].payload_text(), "Embedded");
     }

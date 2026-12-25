@@ -23,7 +23,7 @@ fn build_dlt_message(ecu: &str, apid: &str, ctid: &str, log_level: u8, payload: 
     msg.push(0x00); // MCNT
 
     let payload_bytes = payload.as_bytes();
-    let total_len: u16 = 4 + 10 + payload_bytes.len() as u16; // StdHdr + ExtHdr + Payload
+    let total_len: u16 = 4 + 10 + 4 + payload_bytes.len() as u16; // StdHdr + ExtHdr + Message ID + Payload
     msg.extend_from_slice(&total_len.to_be_bytes()); // BIG ENDIAN per DLT spec
 
     // 3. Extended Header (10 bytes)
@@ -44,7 +44,8 @@ fn build_dlt_message(ecu: &str, apid: &str, ctid: &str, log_level: u8, payload: 
     }
     msg.extend_from_slice(&ctid_bytes);
 
-    // 4. Payload
+    // 4. Message ID and application payload
+    msg.extend_from_slice(&0x0102_0304u32.to_le_bytes());
     msg.extend_from_slice(payload_bytes);
 
     msg
