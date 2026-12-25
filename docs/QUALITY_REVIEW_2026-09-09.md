@@ -3,7 +3,7 @@
 ## 2026-12-24 追補
 
 - `serde`/`serde_core`/`serde_derive` を 1.0.230、`serde_json` を 1.0.157 へ更新し、`cargo audit --deny warnings` の警告を解消した。
-- RustSec workflowのPR/master push path filterを削除し、すべてのPRで監査を実行するようにした。required checkへの追加はGitHub設定側で未実施。
+- RustSec workflowのPR/master push path filterを削除し、master向けのすべてのPRで監査を実行するようにした。required checkへの追加はGitHub設定側で未実施。
 - 空ファイル・全破損ファイルのロード完了時に、0件になった理由をUIへ表示する回帰処理とテストを追加した。
 - 非VerboseのLog/TraceメッセージだけMessage IDをLE/BEで分離し、Control payloadは保持するparserと詳細画面表示を追加した。
 - 設定ファイル置換をWindowsで既存ファイルを退避・復元できる方式にし、ファイル/TCPロードの再開始時に旧ワーカーをキャンセルする処理を追加した。

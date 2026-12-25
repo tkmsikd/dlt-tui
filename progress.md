@@ -7,7 +7,7 @@
 - 調査exportのu64 timestamp上限、inclusive window、UTF-8 payload上限の境界回帰テストを追加。
 - README/CONTRIBUTINGのテスト手順をCIと同じ `cargo test --all-targets --locked` に統一。
 - `serde`/`serde_core`/`serde_derive` を 1.0.230、`serde_json` を 1.0.157 へ更新。
-- `.github/workflows/audit.yml` のPR/ master push path filterを削除し、全PRでRustSecを実行する構成へ変更。
+- `.github/workflows/audit.yml` のPR/ master push path filterを削除し、master向けの全PRでRustSecを実行する構成へ変更。
 - 空ファイル・全破損ファイルのロード完了時に理由を表示する回帰処理とテストを追加。
 - `cargo audit --deny warnings`、`cargo test --all-targets --locked`（192 passed / 2 ignored）、Clippy、format、MSRV、package検証が成功。
 - required checkへのRustSec追加、ブランチ保護設定の変更は未実施。
