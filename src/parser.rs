@@ -580,7 +580,7 @@ pub fn parse_dlt_message(input: &[u8]) -> Result<(&[u8], DltMessage), ParseError
     // Non-verbose log/trace messages carry a 4-byte Message ID before the
     // application payload. The byte order follows the MSBF flag. Control
     // messages have a different payload layout and remain untouched.
-    if ueh && !is_verbose && message_type.is_some_and(|message_type| message_type <= 2) {
+    if !is_verbose && message_type.is_none_or(|message_type| message_type <= 2) {
         if actual_payload_len < 4 {
             return Err(ParseError::InvalidHeader);
         }
@@ -1037,6 +1037,36 @@ mod tests {
         assert_eq!(msg.message_id, Some(0x1234_5678));
         assert_eq!(msg.payload_raw(), b"BE payload");
         assert_eq!(msg.payload_text(), "BE payload");
+    }
+
+    #[test]
+    fn test_non_verbose_message_id_without_extended_header() {
+        for (htyp, id_bytes) in [
+            (0x20, [0x78, 0x56, 0x34, 0x12]),
+            (0x22, [0x12, 0x34, 0x56, 0x78]),
+        ] {
+            let mut frame = vec![htyp, 0, 0, 13];
+            frame.extend_from_slice(&id_bytes);
+            frame.extend_from_slice(b"Hello");
+            let (remaining, message) = parse_dlt_message(&frame).unwrap();
+            assert!(remaining.is_empty());
+            assert_eq!(message.message_id, Some(0x1234_5678));
+            assert_eq!(message.payload_raw(), b"Hello");
+            assert_eq!(message.apid, None);
+        }
+    }
+
+    #[test]
+    fn test_non_verbose_headerless_message_requires_four_id_bytes() {
+        let incomplete_id = [0x20, 0, 0, 7, 1, 2, 3];
+        assert_eq!(
+            parse_dlt_message(&incomplete_id).unwrap_err(),
+            ParseError::InvalidHeader
+        );
+        let id_only = [0x20, 0, 0, 8, 1, 2, 3, 4];
+        let (_, message) = parse_dlt_message(&id_only).unwrap();
+        assert_eq!(message.message_id, Some(0x0403_0201));
+        assert!(message.payload_raw().is_empty());
     }
 
     #[test]
