@@ -25,7 +25,7 @@ fn storage_message(timestamp_sec: u32, level: u8, apid: &[u8; 4], payload: &[u8]
     bytes.extend_from_slice(&[level << 4, 0]);
     bytes.extend_from_slice(apid);
     bytes.extend_from_slice(b"CTX1");
-    bytes.extend_from_slice(&0x0102_0304u32.to_le_bytes());
+    bytes.extend_from_slice(&(0x0102_0000u32 + timestamp_sec).to_le_bytes());
     bytes.extend_from_slice(payload);
     bytes
 }
@@ -38,7 +38,7 @@ fn raw_message(timestamp_ticks: u32, counter: u8, payload: &[u8]) -> Vec<u8> {
     bytes.extend_from_slice(&[3 << 4, 0]);
     bytes.extend_from_slice(b"LIVE");
     bytes.extend_from_slice(b"TCP1");
-    bytes.extend_from_slice(&0x0102_0304u32.to_be_bytes());
+    bytes.extend_from_slice(&0x0102_0304u32.to_le_bytes());
     bytes.extend_from_slice(payload);
     bytes
 }
@@ -108,17 +108,46 @@ fn investigation_exports_unfiltered_context_from_binary_files() {
     let report = fs::read_to_string(report_path).unwrap();
     assert!(report.contains("Anchor: source=1 message=1"));
     assert!(report.contains("Input files with errors: 1"));
-    assert!(report.contains("source=2 message=2"));
-    assert!(report.contains("source=2 message=3"));
-    assert!(report.contains("media.dlt"));
-    assert!(report.contains("clock=StorageAbsolute timestamp_us=70000000"));
-    assert!(report.contains("time=1970-01-01T00:01:10.000000Z delta=-30.000000s"));
-    assert!(report.contains("time=1970-01-01T00:01:40.000000Z delta=+0.000000s"));
-    assert!(report.contains("time=1970-01-01T00:02:10.000000Z delta=+30.000000s"));
+    let rows: Vec<_> = report
+        .lines()
+        .filter(|line| line.starts_with("source="))
+        .collect();
+    assert_eq!(rows.len(), 3);
+    for (row, (source, file, timestamp, time, delta, id, payload)) in rows.iter().zip([
+        (
+            "source=2 message=2",
+            "media.dlt",
+            70_000_000,
+            "00:01:10",
+            "-30",
+            "01020046",
+            "route open",
+        ),
+        (
+            "source=1 message=1",
+            "ui.dlt",
+            100_000_000,
+            "00:01:40",
+            "+0",
+            "01020064",
+            "play timeout",
+        ),
+        (
+            "source=2 message=3",
+            "media.dlt",
+            130_000_000,
+            "00:02:10",
+            "+30",
+            "01020082",
+            "route reset",
+        ),
+    ]) {
+        assert!(row.starts_with(source), "{row}");
+        assert!(row.contains(file), "{row}");
+        assert!(row.contains(&format!("clock=StorageAbsolute timestamp_us={timestamp} time=1970-01-01T{time}.000000Z delta={delta}.000000s message_id=0x{id}")), "{row}");
+        assert!(row.ends_with(&format!("payload=\"{payload}\"")), "{row}");
+    }
     assert!(report.contains("Comparable entries outside window: 2"));
-    assert!(report.contains("message_id=0x01020304"));
-    assert!(report.find("route open").unwrap() < report.find("play timeout").unwrap());
-    assert!(report.find("play timeout").unwrap() < report.find("route reset").unwrap());
     assert!(!report.contains("too early"));
     assert!(!report.contains("too late"));
 }
@@ -224,6 +253,11 @@ fn live_tcp_receives_fragmented_messages_and_disconnects_cleanly() {
     server.join().unwrap();
 
     assert_eq!(app.logs.len(), 2);
+    assert!(
+        app.logs
+            .iter()
+            .all(|entry| entry.message.message_id == Some(0x0102_0304))
+    );
     assert_eq!(
         app.filtered_log_indices
             .iter()
