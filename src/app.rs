@@ -363,6 +363,7 @@ impl App {
                 let stream_result = crate::tcp_client::stream_from_reader_with_handler(
                     stream,
                     Arc::clone(&skipped_shared),
+                    &load_cancel,
                     |message| {
                         if load_cancel.load(Ordering::Relaxed) {
                             receiver_open = false;
@@ -1396,6 +1397,7 @@ impl App {
             if let Err(e) = crate::tcp_client::stream_from_tcp_with_handler(
                 &addr_owned,
                 skipped_shared,
+                &load_cancel,
                 |message| {
                     if load_cancel.load(Ordering::Relaxed) {
                         return false;
@@ -3108,6 +3110,53 @@ mod tests {
 
         assert!(previous.load(Ordering::Relaxed));
         assert!(app.load_cancel.is_none());
+    }
+
+    #[test]
+    fn replacing_tcp_load_closes_connection_without_valid_messages() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            sync::mpsc,
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let short_id: &[u8] = &[0x20, 0, 0, 7, 1, 2, 3];
+        for bytes in [short_id, &[][..]] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.write_all(bytes).unwrap();
+                ready_tx.send(()).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream.read(&mut [0; 1])
+            });
+
+            let mut app = App::new();
+            app.connect_tcp(&address.to_string());
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let skipped = Arc::clone(app.skipped_bytes_shared.as_ref().unwrap());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while skipped.load(Ordering::Relaxed) < bytes.len() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(skipped.load(Ordering::Relaxed), bytes.len());
+            app.load_files(Vec::new()).unwrap();
+            assert_eq!(
+                server
+                    .join()
+                    .unwrap()
+                    .expect("old TCP connection stayed open"),
+                0
+            );
+            assert!(app.connection_info.is_none());
+            assert!(app.logs.is_empty());
+        }
     }
 
     #[test]

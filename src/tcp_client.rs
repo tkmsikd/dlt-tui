@@ -2,7 +2,7 @@ use std::io::{self, Read};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc::Sender,
 };
 use std::time::Duration;
@@ -16,23 +16,30 @@ const MAX_BUFFER_SIZE: usize = 10 * 1024 * 1024; // 10MB — prevents OOM from u
 /// The connection runs on the calling thread (intended to be spawned in a background thread).
 /// Each resolved endpoint times out after 5 seconds if it is unreachable.
 pub fn stream_from_tcp(addr: &str, tx: Sender<DltMessage>) -> io::Result<()> {
-    stream_from_tcp_with_handler(addr, Arc::new(AtomicUsize::new(0)), |msg| {
-        tx.send(msg).is_ok()
-    })
+    stream_from_tcp_with_handler(
+        addr,
+        Arc::new(AtomicUsize::new(0)),
+        &AtomicBool::new(false),
+        |msg| tx.send(msg).is_ok(),
+    )
 }
 
 /// Connects to a dlt-daemon TCP socket and streams parsed messages to a handler.
 pub fn stream_from_tcp_with_handler<F>(
     addr: &str,
     skipped_bytes: Arc<AtomicUsize>,
+    cancel: &AtomicBool,
     on_message: F,
 ) -> io::Result<()>
 where
     F: FnMut(DltMessage) -> bool,
 {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let stream = connect_with_timeout(addr, CONNECT_TIMEOUT)?;
     stream.set_read_timeout(Some(Duration::from_millis(100)))?;
-    stream_from_reader_inner(stream, Some(skipped_bytes), on_message)
+    stream_from_reader_inner(stream, Some(skipped_bytes), cancel, on_message)
 }
 
 fn connect_with_timeout<A: ToSocketAddrs>(addr: A, timeout: Duration) -> io::Result<TcpStream> {
@@ -66,7 +73,9 @@ where
 /// Reads DLT messages from any `Read` source and sends them through the channel.
 /// Handles both formats: with and without Storage Header.
 pub fn stream_from_reader<R: Read>(mut reader: R, tx: Sender<DltMessage>) -> io::Result<()> {
-    stream_from_reader_inner(&mut reader, None, |msg| tx.send(msg).is_ok())
+    stream_from_reader_inner(&mut reader, None, &AtomicBool::new(false), |msg| {
+        tx.send(msg).is_ok()
+    })
 }
 
 /// Like `stream_from_reader`, but also reports bytes skipped during parser recovery.
@@ -75,25 +84,32 @@ pub fn stream_from_reader_with_skipped<R: Read>(
     tx: Sender<DltMessage>,
     skipped_bytes: Arc<AtomicUsize>,
 ) -> io::Result<()> {
-    stream_from_reader_inner(&mut reader, Some(skipped_bytes), |msg| tx.send(msg).is_ok())
+    stream_from_reader_inner(
+        &mut reader,
+        Some(skipped_bytes),
+        &AtomicBool::new(false),
+        |msg| tx.send(msg).is_ok(),
+    )
 }
 
 /// Streams messages to a caller-provided handler.
-/// Returning `false` from the handler stops parsing cleanly.
+/// Cancellation or returning `false` from the handler stops parsing cleanly.
 pub fn stream_from_reader_with_handler<R: Read, F>(
     mut reader: R,
     skipped_bytes: Arc<AtomicUsize>,
+    cancel: &AtomicBool,
     on_message: F,
 ) -> io::Result<()>
 where
     F: FnMut(DltMessage) -> bool,
 {
-    stream_from_reader_inner(&mut reader, Some(skipped_bytes), on_message)
+    stream_from_reader_inner(&mut reader, Some(skipped_bytes), cancel, on_message)
 }
 
 fn stream_from_reader_inner<R: Read, F>(
     mut reader: R,
     skipped_bytes: Option<Arc<AtomicUsize>>,
+    cancel: &AtomicBool,
     mut on_message: F,
 ) -> io::Result<()>
 where
@@ -107,6 +123,9 @@ where
         .unwrap_or(0);
 
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let (reached_eof, terminal_error) = match reader.read(&mut read_buf) {
             Ok(0) => (true, None),
             Ok(n) => {
@@ -130,6 +149,9 @@ where
         // Try to parse as many messages as possible from the buffer
         let mut consumed = 0;
         loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             let remaining = &buffer[consumed..];
             if remaining.is_empty() {
                 break;
@@ -507,10 +529,15 @@ mod tests {
         let skipped_bytes = Arc::new(AtomicUsize::new(11));
         let mut received = 0;
 
-        stream_from_reader_with_handler(Cursor::new(data), Arc::clone(&skipped_bytes), |_| {
-            received += 1;
-            false
-        })
+        stream_from_reader_with_handler(
+            Cursor::new(data),
+            Arc::clone(&skipped_bytes),
+            &AtomicBool::new(false),
+            |_| {
+                received += 1;
+                false
+            },
+        )
         .unwrap();
 
         assert_eq!(received, 1);
