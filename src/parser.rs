@@ -126,6 +126,7 @@ pub enum ParseError {
     Incomplete(usize),
     InvalidMagicNumber,
     InvalidHeader,
+    ShortMessageId(usize),
     Unknown,
 }
 
@@ -582,7 +583,10 @@ pub fn parse_dlt_message(input: &[u8]) -> Result<(&[u8], DltMessage), ParseError
     // messages have a different payload layout and remain untouched.
     if !is_verbose && message_type.is_none_or(|message_type| message_type <= 2) {
         if actual_payload_len < 4 {
-            return Err(ParseError::InvalidHeader);
+            // The complete frame is present, so recovery can use its declared boundary.
+            return Err(ParseError::ShortMessageId(
+                len as usize + if has_storage_header { 16 } else { 0 },
+            ));
         }
         let id_bytes = &input[..4];
         message_id = Some(if msbf {
@@ -685,6 +689,10 @@ pub fn parse_all_messages(data: &[u8]) -> (Vec<DltMessage>, usize) {
             Ok((remaining, msg)) => {
                 messages.push(msg);
                 input = remaining;
+            }
+            Err(ParseError::ShortMessageId(frame_len)) => {
+                skipped_bytes += frame_len;
+                input = &input[frame_len..];
             }
             Err(ParseError::Incomplete(_)) => {
                 if input.len() > 1
@@ -1061,12 +1069,33 @@ mod tests {
         let incomplete_id = [0x20, 0, 0, 7, 1, 2, 3];
         assert_eq!(
             parse_dlt_message(&incomplete_id).unwrap_err(),
-            ParseError::InvalidHeader
+            ParseError::ShortMessageId(7)
         );
         let id_only = [0x20, 0, 0, 8, 1, 2, 3, 4];
         let (_, message) = parse_dlt_message(&id_only).unwrap();
         assert_eq!(message.message_id, Some(0x0403_0201));
         assert!(message.payload_raw().is_empty());
+    }
+
+    #[test]
+    fn test_parse_all_recovers_after_short_message_id() {
+        let malformed = [0x20, 0, 0, 7, 1, 2, 3];
+        let valid = b"\x20\x00\x00\x0d\x78\x56\x34\x12Hello";
+        for storage in [false, true] {
+            let mut data = Vec::new();
+            if storage {
+                data.extend_from_slice(b"DLT\x01");
+                data.extend_from_slice(&[0; 12]);
+            }
+            data.extend_from_slice(&malformed);
+            let skipped_expected = data.len();
+            data.extend_from_slice(valid);
+            let (messages, skipped) = parse_all_messages(&data);
+            assert_eq!(skipped, skipped_expected);
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].message_id, Some(0x1234_5678));
+            assert_eq!(messages[0].payload_raw(), b"Hello");
+        }
     }
 
     #[test]

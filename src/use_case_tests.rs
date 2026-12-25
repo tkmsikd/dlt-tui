@@ -261,3 +261,42 @@ fn live_tcp_reports_recovered_bytes() {
     assert_eq!(app.skipped_bytes, 4);
     assert!(app.error_message.is_none());
 }
+
+const SHORT_ID_FRAME: &[u8] = &[0x20, 0, 0, 7, 1, 2, 3];
+const VALID_ID_FRAME: &[u8] = b"\x20\x00\x00\x0d\x78\x56\x34\x12Hello";
+
+fn assert_short_id_recovery(app: &App) {
+    assert_eq!(app.logs.len(), 1);
+    assert_eq!(app.logs[0].message.message_id, Some(0x1234_5678));
+    assert_eq!(app.logs[0].message.payload_text(), "Hello");
+    assert_eq!(app.skipped_bytes, SHORT_ID_FRAME.len());
+}
+
+#[test]
+fn file_recovers_after_short_message_id() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("short-id.dlt");
+    fs::write(&path, [SHORT_ID_FRAME, VALID_ID_FRAME].concat()).unwrap();
+    let mut app = App::new();
+    app.load_files(vec![path]).unwrap();
+    wait_for_load(&mut app);
+    assert_short_id_recovery(&app);
+}
+
+#[test]
+fn tcp_recovers_after_short_message_id() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.write_all(SHORT_ID_FRAME).unwrap();
+        stream.write_all(&VALID_ID_FRAME[..5]).unwrap();
+        thread::sleep(Duration::from_millis(10));
+        stream.write_all(&VALID_ID_FRAME[5..]).unwrap();
+    });
+    let mut app = App::new();
+    app.connect_tcp(&address.to_string());
+    wait_for_load(&mut app);
+    server.join().unwrap();
+    assert_short_id_recovery(&app);
+}

@@ -142,6 +142,13 @@ where
                         return Ok(());
                     }
                 }
+                Err(parser::ParseError::ShortMessageId(frame_len)) => {
+                    consumed += frame_len;
+                    total_skipped += frame_len;
+                    if let Some(skipped_bytes) = &skipped_bytes {
+                        skipped_bytes.store(total_skipped, Ordering::Relaxed);
+                    }
+                }
                 Err(parser::ParseError::Incomplete(_)) => {
                     // A valid raw frame can contain storage magic in its
                     // payload, so only salvage a later candidate once the
