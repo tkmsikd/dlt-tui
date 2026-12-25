@@ -266,6 +266,9 @@ impl TextWriter {
                 entry.daemon_epoch, entry.daemon_wrap_offset
             )?;
         }
+        if let Some(id) = log.message_id {
+            write!(self.file, " message_id=0x{id:08X}")?;
+        }
         writeln!(
             self.file,
             " ecu={:?} app={:?} ctx={:?} level={:?} payload={:?}{}",
@@ -294,16 +297,19 @@ impl TextWriter {
             None => "---",
         };
 
-        writeln!(
+        write!(
             self.file,
-            "{} [{}] [{}] [{}] [{}] {}",
+            "{} [{}] [{}] [{}] [{}] ",
             format_message_timestamp(log),
             log.ecu_id,
             log.apid.as_deref().unwrap_or("-"),
             log.ctid.as_deref().unwrap_or("-"),
-            level_str,
-            log.payload_text()
-        )
+            level_str
+        )?;
+        if let Some(id) = log.message_id {
+            write!(self.file, "message_id=0x{id:08X} ")?;
+        }
+        writeln!(self.file, "{}", log.payload_text())
     }
 
     pub fn finish(mut self) -> io::Result<()> {
@@ -504,6 +510,38 @@ mod tests {
 
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read_to_string(export_path).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn both_exports_preserve_an_id_only_non_verbose_message() {
+        let mut frame = b"DLT\x01".to_vec();
+        frame.extend_from_slice(&1u32.to_le_bytes());
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        frame.extend_from_slice(b"ECU1");
+        frame.extend_from_slice(&[0x20, 0, 0, 8, 0x78, 0x56, 0x34, 0x12]);
+        let (_, message) = crate::parser::parse_dlt_message(&frame).unwrap();
+        assert!(message.payload_raw().is_empty());
+        let temp = tempdir().unwrap();
+        let filtered = temp.path().join("filtered.txt");
+        export_to_txt(&[&message], filtered.to_str().unwrap()).unwrap();
+        assert!(
+            fs::read_to_string(filtered)
+                .unwrap()
+                .contains("message_id=0x12345678")
+        );
+
+        let logs = [LogEntry::new(message, Some("capture.dlt".into()), 0)];
+        let report = Investigation::select(&logs, 0, Default::default()).unwrap();
+        let investigation = temp.path().join("investigation.txt");
+        let mut writer =
+            TextWriter::create_investigation(&investigation, &report, &logs[0], 0, 0).unwrap();
+        writer
+            .write_investigation_entry(&logs[0], 1_000_000)
+            .unwrap();
+        writer.finish().unwrap();
+        let output = fs::read_to_string(investigation).unwrap();
+        assert!(output.contains("message_id=0x12345678"));
+        assert!(output.contains("payload=\"\""));
     }
 
     #[test]

@@ -129,6 +129,7 @@ In the detail view, `j`/`k` changes logs and PageUp/PageDown scrolls the detail 
 - Storage timestamps are treated as absolute time. Daemon-relative timestamps display as ticks and retain per-source input order across resets; deltas across clock domains or detected restarts show `N/A`.
 - `.zip` archives: only the first file entry is read; directory entries are skipped. Zip one `.dlt` per archive, or use `.gz`.
 - `E` exports the filtered view to `dlt_export_<timestamp>.txt` in the current working directory.
+- Both export formats include the decoded hexadecimal Message ID when present; messages without an ID retain their existing payload representation.
 - `I` exports the 30 seconds before and after the selected event to `dlt_investigation_<timestamp>.txt` in the current working directory. It searches all loaded file logs, ignoring the active view filters. It retains up to 500 nearest entries in time order and caps each decoded payload at 2 KiB before escaping. The report includes input errors, omissions, source paths, and one-based parsed message numbers.
 - `i` prompts for `before,after` in seconds (each 0-86400); for example, `120,30` includes two minutes before and 30 seconds after the selected event. Enter exports once with that window; Esc cancels without changing filters or the default `I` behavior.
 - Investigation reports include full UTC storage timestamps or raw daemon-relative time, the original microsecond value, signed seconds relative to the selected event, range bounds, and the count of comparable entries outside the window.

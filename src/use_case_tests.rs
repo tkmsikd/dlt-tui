@@ -116,6 +116,7 @@ fn investigation_exports_unfiltered_context_from_binary_files() {
     assert!(report.contains("time=1970-01-01T00:01:40.000000Z delta=+0.000000s"));
     assert!(report.contains("time=1970-01-01T00:02:10.000000Z delta=+30.000000s"));
     assert!(report.contains("Comparable entries outside window: 2"));
+    assert!(report.contains("message_id=0x01020304"));
     assert!(report.find("route open").unwrap() < report.find("play timeout").unwrap());
     assert!(report.find("play timeout").unwrap() < report.find("route reset").unwrap());
     assert!(!report.contains("too early"));
