@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-25
+
+### Added
+
+- Investigation exports around the selected event with `I` (30 seconds before and after) or `i` (custom time range), including context from all loaded files regardless of active filters.
+- Investigation reports include source paths, message numbers, UTC storage timestamps or daemon-relative time, signed deltas, input errors, and counts of omitted entries. Exports retain the 500 nearest entries.
+- Decoded hexadecimal Message IDs for non-verbose DLT messages, including frames without extended headers, in the detail view and both export formats.
+
+### Fixed
+
+- Kept investigation windows within comparable clock domains and unambiguous daemon epochs, with inclusive time bounds and UTF-8-safe payload limits.
+- Preserved valid following frames when malformed non-verbose messages contain short Message IDs, for both file loading and live TCP.
+- Cancelled superseded file and TCP readers independently of decoded message delivery, including idle or malformed-only established TCP connections.
+- Preserved the existing filter configuration until atomic replacement succeeds and reported why empty or corrupt inputs produce no logs.
+
+### Changed
+
+- Updated locked security dependencies and pinned CI actions; RustSec now runs on every pull request targeting master.
+- Clarified non-verbose input requirements and contributor verification commands. The filtered-view `E` export retains its existing selection and workflow.
+
 ## [1.3.0] - 2026-11-20
 
 ### Added
@@ -207,7 +227,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Security hardening** — Zip bomb protection (500MB limit), terminal injection sanitization
 - **CLI argument support** — pass a directory or file path to open directly
 
-[Unreleased]: https://github.com/tkmsikd/dlt-tui/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/tkmsikd/dlt-tui/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/tkmsikd/dlt-tui/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/tkmsikd/dlt-tui/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/tkmsikd/dlt-tui/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/tkmsikd/dlt-tui/compare/v1.0.0...v1.1.0
